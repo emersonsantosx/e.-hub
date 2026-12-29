@@ -91,11 +91,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -103,11 +106,17 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -120,6 +129,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -129,6 +140,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -137,6 +149,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private var refresh by mutableIntStateOf(0)
@@ -246,6 +259,52 @@ private fun lastUsedByPackage(context: Context): Map<String, Long> {
 // adaptativo (fundo e frente) recortadas no mesmo quadrado arredondado.
 // O icone adaptativo tem 108 de area total e 72 visiveis; desenhar as camadas
 // em 108/72 do tamanho e recortar o centro reproduz o recorte do sistema.
+//
+// Nada de fundo branco forcado: era ele que virava a moldura branca em volta
+// dos jogos sem camada de fundo e dos icones legados. Onde a arte nao cobre
+// a borda, o fundo sai da cor da propria borda da arte; onde a borda e
+// transparente, o icone aparece sem moldura nenhuma.
+private fun borderColor(bitmap: Bitmap, inset: Int): Int? {
+    val buckets = HashMap<Int, IntArray>()
+    var sampled = 0
+    var opaque = 0
+    fun sample(x: Int, y: Int) {
+        sampled++
+        val color = bitmap.getPixel(x, y)
+        if (android.graphics.Color.alpha(color) < 200) return
+        opaque++
+        val r = android.graphics.Color.red(color)
+        val g = android.graphics.Color.green(color)
+        val b = android.graphics.Color.blue(color)
+        val bucket = buckets.getOrPut(((r shr 5) shl 6) or ((g shr 5) shl 3) or (b shr 5)) {
+            IntArray(4)
+        }
+        bucket[0]++
+        bucket[1] += r
+        bucket[2] += g
+        bucket[3] += b
+    }
+    val max = bitmap.width - 1 - inset
+    var i = inset
+    while (i <= max) {
+        sample(i, inset)
+        sample(i, max)
+        sample(inset, i)
+        sample(max, i)
+        i += 4
+    }
+    if (sampled == 0 || opaque < sampled * 0.35f) return null
+    val best = buckets.values.maxByOrNull { it[0] } ?: return null
+    return android.graphics.Color.rgb(best[1] / best[0], best[2] / best[0], best[3] / best[0])
+}
+
+private fun renderLayer(drawable: android.graphics.drawable.Drawable, size: Int): Bitmap {
+    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    drawable.setBounds(0, 0, size, size)
+    drawable.draw(Canvas(bitmap))
+    return bitmap
+}
+
 private fun renderIcon(drawable: android.graphics.drawable.Drawable): Bitmap {
     val size = 320
     val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -258,23 +317,40 @@ private fun renderIcon(drawable: android.graphics.drawable.Drawable): Bitmap {
         val layer = size * 108 / 72
         val offset = (size - layer) / 2
         val background = drawable.background
+        val foreground = drawable.foreground
+        // A borda visivel fica a 18/108 da camada; amostrar ali da a cor que
+        // o proprio icone mostra na borda, para preencher qualquer falha da
+        // camada de fundo sem inventar branco.
+        val edgeInset = (size * 18 / 108f).roundToInt()
+        val fill = when {
+            background != null -> borderColor(renderLayer(background, size), edgeInset)
+            foreground != null -> borderColor(renderLayer(foreground, size), edgeInset)
+            else -> null
+        }
+        if (fill != null) canvas.drawColor(fill)
         if (background != null) {
             background.setBounds(offset, offset, offset + layer, offset + layer)
             background.draw(canvas)
-        } else {
-            canvas.drawColor(android.graphics.Color.WHITE)
         }
-        drawable.foreground?.let { foreground ->
+        if (foreground != null) {
             foreground.setBounds(offset, offset, offset + layer, offset + layer)
             foreground.draw(canvas)
         }
     } else {
-        // Jogo antigo, sem icone adaptativo: icone centrado sobre branco,
-        // como a Samsung faz com icones legados.
-        canvas.drawColor(android.graphics.Color.WHITE)
-        val inset = (size * 0.14f).toInt()
-        drawable.setBounds(inset, inset, size - inset, size - inset)
-        drawable.draw(canvas)
+        // Jogo antigo, sem icone adaptativo: arte de ponta a ponta, sem o
+        // respiro sobre branco que virava moldura. Arte com margem
+        // transparente entra ampliada e sem fundo forcado.
+        val fill = borderColor(renderLayer(drawable, size), 0)
+        if (fill != null) {
+            canvas.drawColor(fill)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+        } else {
+            val scaled = (size * 1.18f).roundToInt()
+            val offset = (size - scaled) / 2
+            drawable.setBounds(offset, offset, offset + scaled, offset + scaled)
+            drawable.draw(canvas)
+        }
     }
     return bitmap
 }
@@ -285,7 +361,7 @@ private fun renderIcon(drawable: android.graphics.drawable.Drawable): Bitmap {
 private object IconCache {
     val memory = ConcurrentHashMap<String, ImageBitmap>()
     val locks = ConcurrentHashMap<String, Any>()
-    fun key(game: Game) = "${game.pkg}-${game.updatedAt}"
+    fun key(game: Game) = "v2-${game.pkg}-${game.updatedAt}"
 }
 
 private fun loadIcon(context: Context, game: Game): ImageBitmap? {
@@ -471,10 +547,17 @@ private fun HubApp(refresh: Int) {
     val gridState = rememberLazyGridState()
     val density = LocalDensity.current
     var draggingPkg by remember { mutableStateOf<String?>(null) }
-    var dragOffset by remember { mutableStateOf(Offset.Zero) }
+    // Lido so dentro do graphicsLayer da celula arrastada: mexer o dedo nao
+    // recompoe a tela inteira, que era parte do travamento do arrasto.
+    val dragOffset = remember { mutableStateOf(Offset.Zero) }
+    var settling by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     var menuOpen by remember { mutableStateOf(false) }
     var sheetGame by remember { mutableStateOf<Game?>(null) }
+    var sheetAnchor by remember { mutableStateOf<Rect?>(null) }
+    var rootSize by remember { mutableStateOf(IntSize.Zero) }
+    var sheetSize by remember { mutableStateOf(IntSize.Zero) }
     var addOpen by remember { mutableStateOf(false) }
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -492,11 +575,9 @@ private fun HubApp(refresh: Int) {
     }
 
     val all = apps ?: emptyList()
-    val manualIndex = remember(manualOrder) {
-        manualOrder.withIndex().associate { it.value to it.index }
-    }
-    val shown = all
-        .filter { (it.isGameCategory || it.pkg in added) && it.pkg !in hidden }
+    val shown = remember(all, pinned, hidden, added, sort, manualOrder) {
+        val manualIndex = manualOrder.withIndex().associate { it.value to it.index }
+        all.filter { (it.isGameCategory || it.pkg in added) && it.pkg !in hidden }
         .sortedWith(
             compareByDescending<Game> { it.pkg in pinned }.thenComparator { a, b ->
                 when (sort) {
@@ -513,6 +594,7 @@ private fun HubApp(refresh: Int) {
                     ?: a.name.lowercase().compareTo(b.name.lowercase())
             }
         )
+    }
     // Arrastar para organizar: a primeira troca de lugar nasce da ordem que
     // esta na tela e vira a ordem manual guardada. Fixado continua no topo,
     // entao o arrasto so troca de lugar dentro do mesmo grupo, fixados entre
@@ -535,7 +617,6 @@ private fun HubApp(refresh: Int) {
         if (from < 0 || to < 0 || from == to) return false
         order.add(to, order.removeAt(from))
         manualOrder = order
-        prefs.saveManualOrder(order)
         if (sort != SortMode.MANUAL) {
             sort = SortMode.MANUAL
             prefs.sort = SortMode.MANUAL
@@ -543,7 +624,7 @@ private fun HubApp(refresh: Int) {
         // O item muda de casa na grade; compensar o deslocamento mantem o
         // icone parado debaixo do dedo, sem pulo.
         if (dragInfo != null && targetInfo != null) {
-            dragOffset += Offset(
+            dragOffset.value += Offset(
                 (dragInfo.offset.x - targetInfo.offset.x).toFloat(),
                 (dragInfo.offset.y - targetInfo.offset.y).toFloat()
             )
@@ -556,13 +637,17 @@ private fun HubApp(refresh: Int) {
         val visible = gridState.layoutInfo.visibleItemsInfo
         val dragInfo = visible.firstOrNull { it.key == dragPkg } ?: return false
         val center = Offset(
-            dragInfo.offset.x + dragInfo.size.width / 2f + dragOffset.x,
-            dragInfo.offset.y + dragInfo.size.height / 2f + dragOffset.y
+            dragInfo.offset.x + dragInfo.size.width / 2f + dragOffset.value.x,
+            dragInfo.offset.y + dragInfo.size.height / 2f + dragOffset.value.y
         )
         val target = visible.firstOrNull { item ->
-            item.key is String && item.key != dragPkg &&
-                center.x >= item.offset.x && center.x < item.offset.x + item.size.width &&
-                center.y >= item.offset.y && center.y < item.offset.y + item.size.height
+            if (item.key !is String || item.key == dragPkg) return@firstOrNull false
+            val shrinkX = item.size.width * 0.10f
+            val shrinkY = item.size.height * 0.10f
+            center.x >= item.offset.x + shrinkX &&
+                center.x < item.offset.x + item.size.width - shrinkX &&
+                center.y >= item.offset.y + shrinkY &&
+                center.y < item.offset.y + item.size.height - shrinkY
         } ?: return false
         return moveDraggedTo(target.key as String)
     }
@@ -573,22 +658,23 @@ private fun HubApp(refresh: Int) {
         if (draggingPkg == null) return@LaunchedEffect
         val edge = with(density) { 88.dp.toPx() }
         while (true) {
-            delay(16)
+            withFrameMillis { }
+            if (settling) break
             val dragPkg = draggingPkg ?: break
             val dragInfo = gridState.layoutInfo.visibleItemsInfo
                 .firstOrNull { it.key == dragPkg } ?: continue
-            val centerY = dragInfo.offset.y + dragInfo.size.height / 2f + dragOffset.y
+            val centerY = dragInfo.offset.y + dragInfo.size.height / 2f + dragOffset.value.y
             val viewport = gridState.layoutInfo.viewportSize.height.toFloat()
             val delta = when {
-                centerY < edge -> -((edge - centerY) / edge * 18f).coerceIn(2f, 18f)
+                centerY < edge -> -((edge - centerY) / edge * 14f).coerceIn(2f, 14f)
                 centerY > viewport - edge ->
-                    ((centerY - (viewport - edge)) / edge * 18f).coerceIn(2f, 18f)
+                    ((centerY - (viewport - edge)) / edge * 14f).coerceIn(2f, 14f)
                 else -> 0f
             }
             if (delta != 0f) {
                 val consumed = gridState.scrollBy(delta)
                 if (consumed != 0f) {
-                    dragOffset = dragOffset.copy(y = dragOffset.y + consumed)
+                    dragOffset.value = dragOffset.value.copy(y = dragOffset.value.y + consumed)
                     updateDragTarget()
                 }
             }
@@ -616,6 +702,29 @@ private fun HubApp(refresh: Int) {
     val candidates = all
         .filter { it.pkg !in shownPkgs }
         .sortedBy { it.name.lowercase() }
+
+    fun launchUninstall(pkg: String): Boolean = try {
+        context.startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")))
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    // Desinstalar varios: o Android confirma um por vez, entao a fila anda
+    // sozinha a cada volta para o e. hub, como no Gaming Hub.
+    var uninstallQueue by remember { mutableStateOf<List<String>>(emptyList()) }
+    var uninstallAwaiting by remember { mutableStateOf(false) }
+    LaunchedEffect(refresh) {
+        if (uninstallAwaiting) {
+            if (uninstallQueue.isEmpty()) {
+                uninstallAwaiting = false
+            } else {
+                val next = uninstallQueue.first()
+                uninstallQueue = uninstallQueue.drop(1)
+                launchUninstall(next)
+            }
+        }
+    }
 
     fun launch(game: Game) {
         val intent = context.packageManager.getLaunchIntentForPackage(game.pkg)
@@ -646,7 +755,7 @@ private fun HubApp(refresh: Int) {
 
     MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
         Surface(modifier = Modifier.fillMaxSize(), color = palette.bg) {
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(modifier = Modifier.fillMaxSize().onSizeChanged { rootSize = it }) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -758,18 +867,17 @@ private fun HubApp(refresh: Int) {
                                     palette = palette,
                                     pinned = game.pkg in pinned,
                                     selected = game.pkg in selected,
+                                    selecting = selecting,
                                     dragging = dragging,
                                     modifier = if (dragging) {
                                         Modifier
                                             .zIndex(2f)
                                             .graphicsLayer {
-                                                translationX = dragOffset.x
-                                                translationY = dragOffset.y
-                                                scaleX = 1.05f
-                                                scaleY = 1.05f
+                                                translationX = dragOffset.value.x
+                                                translationY = dragOffset.value.y
                                             }
                                     } else {
-                                        Modifier.animateItem()
+                                        Modifier.animateItem(placementSpec = tween(200))
                                     },
                                     onClick = {
                                         if (selecting) {
@@ -782,18 +890,47 @@ private fun HubApp(refresh: Int) {
                                             launch(game)
                                         }
                                     },
-                                    onLongClick = { if (!selecting) sheetGame = game },
+                                    onLongClick = { anchor ->
+                                        if (!selecting) {
+                                            sheetAnchor = anchor
+                                            sheetGame = game
+                                        }
+                                    },
                                     onDragStart = {
                                         draggingPkg = game.pkg
-                                        dragOffset = Offset.Zero
+                                        dragOffset.value = Offset.Zero
                                     },
                                     onDrag = { delta ->
-                                        dragOffset += delta
+                                        dragOffset.value += delta
                                         updateDragTarget()
                                     },
-                                    onDragEnd = {
-                                        draggingPkg = null
-                                        dragOffset = Offset.Zero
+                                    onDragEnd = { moved ->
+                                        // A ordem nova so e guardada ao soltar.
+                                        prefs.saveManualOrder(manualOrder)
+                                        if (!moved || dragOffset.value == Offset.Zero) {
+                                            draggingPkg = null
+                                            dragOffset.value = Offset.Zero
+                                        } else if (!settling) {
+                                            // Assenta na celula deslizando, sem
+                                            // o salto seco de antes.
+                                            settling = true
+                                            scope.launch {
+                                                val start = dragOffset.value
+                                                val startTime = withFrameMillis { it }
+                                                var t = 0f
+                                                while (t < 1f) {
+                                                    withFrameMillis { frame ->
+                                                        t = ((frame - startTime) / 170f)
+                                                            .coerceIn(0f, 1f)
+                                                    }
+                                                    val eased = 1f - (1f - t) * (1f - t)
+                                                    dragOffset.value = start * (1f - eased)
+                                                }
+                                                dragOffset.value = Offset.Zero
+                                                draggingPkg = null
+                                                settling = false
+                                            }
+                                        }
                                     }
                                 )
                             }
@@ -889,14 +1026,17 @@ private fun HubApp(refresh: Int) {
                     )
                 }
 
-                // Janela ao pressionar e segurar.
+                // Janela ao pressionar e segurar: sobre o aplicativo, ancorada
+                // no icone pressionado, como no Gaming Hub. Abre acima do
+                // icone quando cabe e abaixo quando nao cabe, com a pontinha
+                // apontando para ele.
                 AnimatedVisibility(
                     visible = sheetGame != null,
                     enter = fadeIn(tween(220)),
                     exit = fadeOut(tween(180))
                 ) {
                     Box(
-                        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))
+                        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.28f))
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
@@ -904,72 +1044,146 @@ private fun HubApp(refresh: Int) {
                     )
                 }
                 var lastSheet by remember { mutableStateOf<Game?>(null) }
-                if (sheetGame != null) lastSheet = sheetGame
+                var lastSheetAnchor by remember { mutableStateOf<Rect?>(null) }
+                if (sheetGame != null) {
+                    lastSheet = sheetGame
+                    lastSheetAnchor = sheetAnchor
+                }
                 val sheet = lastSheet
-                AnimatedVisibility(
-                    visible = sheetGame != null,
-                    enter = fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.96f),
-                    exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.96f),
-                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 18.dp)
-                ) {
-                    if (sheet != null) {
-                        GameSheet(
-                            game = sheet,
-                            palette = palette,
-                            pinned = sheet.pkg in pinned,
-                            onPin = {
-                                pinned = if (sheet.pkg in pinned) pinned - sheet.pkg else pinned + sheet.pkg
-                                prefs.savePinned(pinned)
-                                showPill(if (sheet.pkg in pinned) {
-                                    "${sheet.name} fixado no topo"
-                                } else {
-                                    "${sheet.name} desafixado"
-                                })
-                                sheetGame = null
-                            },
-                            onInfo = {
-                                sheetGame = null
-                                try {
-                                    context.startActivity(
-                                        Intent(
-                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                            Uri.parse("package:${sheet.pkg}")
-                                        )
-                                    )
-                                } catch (e: Exception) {
-                                    showPill("Não deu para abrir as informações")
-                                }
-                            },
-                            onRemove = {
-                                hidden = hidden + sheet.pkg
-                                added = added - sheet.pkg
-                                pinned = pinned - sheet.pkg
-                                prefs.saveHidden(hidden)
-                                prefs.saveAdded(added)
-                                prefs.savePinned(pinned)
-                                showPill("${sheet.name} removido do e. hub")
-                                sheetGame = null
-                            },
-                            onSelect = {
-                                selecting = true
-                                selected = setOf(sheet.pkg)
-                                sheetGame = null
-                            },
-                            onUninstall = {
-                                sheetGame = null
-                                try {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_DELETE, Uri.parse("package:${sheet.pkg}"))
-                                    )
-                                } catch (e: Exception) {
-                                    showPill("Não deu para desinstalar ${sheet.name}")
-                                }
-                            }
+                val anchor = lastSheetAnchor
+                val sheetWidthPx = with(density) { 288.dp.toPx() }
+                val sheetHeightPx = if (sheetSize.height > 0) {
+                    sheetSize.height.toFloat()
+                } else {
+                    with(density) { 248.dp.toPx() }
+                }
+                val marginPx = with(density) { 12.dp.toPx() }
+                val gapPx = with(density) { 12.dp.toPx() }
+                val topMinPx = with(density) { 48.dp.toPx() }
+                val sheetX: Float
+                val sheetY: Float
+                val tipAbove: Boolean
+                if (anchor == null || rootSize.width == 0) {
+                    sheetX = (rootSize.width - sheetWidthPx) / 2f
+                    sheetY = (rootSize.height - sheetHeightPx) / 2f
+                    tipAbove = true
+                } else {
+                    sheetX = (anchor.center.x - sheetWidthPx / 2f).coerceIn(
+                        marginPx,
+                        (rootSize.width - marginPx - sheetWidthPx).coerceAtLeast(marginPx)
+                    )
+                    val aboveY = anchor.top - gapPx - sheetHeightPx
+                    tipAbove = aboveY >= topMinPx
+                    sheetY = if (tipAbove) {
+                        aboveY
+                    } else {
+                        (anchor.bottom + gapPx).coerceAtMost(
+                            (rootSize.height - marginPx - sheetHeightPx)
+                                .coerceAtLeast(topMinPx)
                         )
                     }
                 }
+                val tipXPx = if (anchor == null) {
+                    sheetWidthPx / 2f
+                } else {
+                    (anchor.center.x - sheetX).coerceIn(
+                        with(density) { 28.dp.toPx() },
+                        sheetWidthPx - with(density) { 28.dp.toPx() }
+                    )
+                }
+                AnimatedVisibility(
+                    visible = sheetGame != null,
+                    enter = fadeIn(tween(200)) + scaleIn(
+                        tween(200), initialScale = 0.94f,
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
+                            tipXPx / sheetWidthPx, if (tipAbove) 1f else 0f
+                        )
+                    ),
+                    exit = fadeOut(tween(160)) + scaleOut(
+                        tween(160), targetScale = 0.96f,
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
+                            tipXPx / sheetWidthPx, if (tipAbove) 1f else 0f
+                        )
+                    ),
+                    modifier = Modifier
+                        .offset { IntOffset(sheetX.roundToInt(), sheetY.roundToInt()) }
+                        .onSizeChanged { sheetSize = it }
+                ) {
+                    if (sheet != null) {
+                        Box {
+                            GameSheet(
+                                game = sheet,
+                                palette = palette,
+                                pinned = sheet.pkg in pinned,
+                                onPin = {
+                                    pinned = if (sheet.pkg in pinned) pinned - sheet.pkg else pinned + sheet.pkg
+                                    prefs.savePinned(pinned)
+                                    showPill(if (sheet.pkg in pinned) {
+                                        "${sheet.name} fixado no topo"
+                                    } else {
+                                        "${sheet.name} desafixado"
+                                    })
+                                    sheetGame = null
+                                },
+                                onInfo = {
+                                    sheetGame = null
+                                    try {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.parse("package:${sheet.pkg}")
+                                            )
+                                        )
+                                    } catch (e: Exception) {
+                                        showPill("Não deu para abrir as informações")
+                                    }
+                                },
+                                onRemove = {
+                                    hidden = hidden + sheet.pkg
+                                    added = added - sheet.pkg
+                                    pinned = pinned - sheet.pkg
+                                    prefs.saveHidden(hidden)
+                                    prefs.saveAdded(added)
+                                    prefs.savePinned(pinned)
+                                    showPill("${sheet.name} removido do e. hub")
+                                    sheetGame = null
+                                },
+                                onSelect = {
+                                    selecting = true
+                                    selected = setOf(sheet.pkg)
+                                    sheetGame = null
+                                },
+                                onUninstall = {
+                                    sheetGame = null
+                                    if (!launchUninstall(sheet.pkg)) {
+                                        showPill("Não deu para desinstalar ${sheet.name}")
+                                    }
+                                }
+                            )
+                            // Pontinha apontando para o icone pressionado.
+                            Box(
+                                modifier = Modifier
+                                    .offset {
+                                        IntOffset(
+                                            (tipXPx - with(density) { 7.dp.toPx() }).roundToInt(),
+                                            if (tipAbove) {
+                                                (sheetHeightPx - with(density) { 7.dp.toPx() })
+                                                    .roundToInt()
+                                            } else {
+                                                (-with(density) { 7.dp.toPx() }).roundToInt()
+                                            }
+                                        )
+                                    }
+                                    .size(14.dp)
+                                    .rotate(45f)
+                                    .background(palette.menuBg)
+                            )
+                        }
+                    }
+                }
 
-                // Barra do modo selecionar.
+                // Barra do modo selecionar, como no Gaming Hub: Desinstalar e
+                // Remover do e. hub embaixo, valendo para os selecionados.
                 AnimatedVisibility(
                     visible = selecting,
                     enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { it / 2 },
@@ -979,29 +1193,85 @@ private fun HubApp(refresh: Int) {
                 ) {
                     Row(
                         modifier = Modifier
+                            .width(330.dp)
                             .shadow(16.dp, RoundedCornerShape(999.dp))
                             .clip(RoundedCornerShape(999.dp))
                             .background(palette.pillBg)
                             .border(1.dp, palette.menuLine, RoundedCornerShape(999.dp))
-                            .padding(start = 20.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            if (selected.size == 1) "1 jogo selecionado" else "${selected.size} jogos selecionados",
-                            color = palette.text, fontSize = 14.5.sp, fontWeight = FontWeight(600)
-                        )
-                        Spacer(Modifier.width(18.dp))
-                        Box(
-                            modifier = Modifier
+                        val enabled = selected.isNotEmpty()
+                        Column(
+                            modifier = Modifier.weight(1f)
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(Blue)
-                                .clickable {
+                                .clickable(enabled = enabled) {
+                                    val pkgs = selected.toList()
                                     selecting = false
                                     selected = emptySet()
+                                    if (pkgs.size > 1) {
+                                        uninstallQueue = pkgs.drop(1)
+                                        uninstallAwaiting = true
+                                        showPill(
+                                            "Desinstalando ${pkgs.size} jogos, um por vez"
+                                        )
+                                    }
+                                    if (!launchUninstall(pkgs.first())) {
+                                        uninstallQueue = emptyList()
+                                        uninstallAwaiting = false
+                                        showPill("Não deu para desinstalar")
+                                    }
                                 }
-                                .padding(horizontal = 18.dp, vertical = 9.dp)
+                                .padding(vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text("Concluir", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight(650))
+                            Icon(
+                                Icons.Filled.RemoveCircleOutline, contentDescription = null,
+                                tint = if (enabled) palette.text else palette.faint,
+                                modifier = Modifier.size(23.dp)
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                "Desinstalar",
+                                color = if (enabled) palette.text else palette.faint,
+                                fontSize = 12.5.sp, fontWeight = FontWeight(550)
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(enabled = enabled) {
+                                    val count = selected.size
+                                    hidden = hidden + selected
+                                    added = added - selected
+                                    pinned = pinned - selected
+                                    prefs.saveHidden(hidden)
+                                    prefs.saveAdded(added)
+                                    prefs.savePinned(pinned)
+                                    selecting = false
+                                    selected = emptySet()
+                                    showPill(
+                                        if (count == 1) {
+                                            "1 jogo removido do e. hub"
+                                        } else {
+                                            "$count jogos removidos do e. hub"
+                                        }
+                                    )
+                                }
+                                .padding(vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                Icons.Filled.Delete, contentDescription = null,
+                                tint = if (enabled) palette.text else palette.faint,
+                                modifier = Modifier.size(23.dp)
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                "Remover do e. hub",
+                                color = if (enabled) palette.text else palette.faint,
+                                fontSize = 12.5.sp, fontWeight = FontWeight(550)
+                            )
                         }
                     }
                 }
@@ -1059,30 +1329,41 @@ private fun GameCell(
     palette: Palette,
     pinned: Boolean,
     selected: Boolean,
+    selecting: Boolean,
     dragging: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
-    onLongClick: () -> Unit,
+    onLongClick: (Rect?) -> Unit,
     onDragStart: () -> Unit,
     onDrag: (Offset) -> Boolean,
-    onDragEnd: () -> Unit
+    onDragEnd: (Boolean) -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
-        if (pressed && !dragging) 0.93f else 1f, tween(180), label = "press"
+        when {
+            dragging -> 1.06f
+            pressed -> 0.93f
+            else -> 1f
+        },
+        tween(160), label = "press"
     )
+    var cellCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var iconCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val currentOnClick by rememberUpdatedState(onClick)
     val currentOnLongClick by rememberUpdatedState(onLongClick)
     val currentOnDragStart by rememberUpdatedState(onDragStart)
     val currentOnDrag by rememberUpdatedState(onDrag)
     val currentOnDragEnd by rememberUpdatedState(onDragEnd)
     val currentDragging by rememberUpdatedState(dragging)
+    val currentSelecting by rememberUpdatedState(selecting)
     DisposableEffect(game.pkg) {
-        onDispose { if (currentDragging) currentOnDragEnd() }
+        onDispose { if (currentDragging) currentOnDragEnd(true) }
     }
     Column(
-        modifier = modifier.pointerInput(game.pkg) {
+        modifier = modifier
+            .onGloballyPositioned { cellCoords = it }
+            .pointerInput(game.pkg) {
             // Um gesto so para tocar, segurar e arrastar: toque curto abre,
             // segurar e soltar abre a janela, segurar e arrastar organiza.
             // Antes de segurar, nada e consumido e a grade rola normal.
@@ -1090,7 +1371,10 @@ private fun GameCell(
                 while (true) {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     pressed = true
-                    var last = down.position
+                    fun rootPosition(position: Offset): Offset =
+                        cellCoords?.localToRoot(position) ?: position
+                    val downRoot = rootPosition(down.position)
+                    var lastRoot = downRoot
                     val beforeLongPress = withTimeoutOrNull(
                         viewConfiguration.longPressTimeoutMillis
                     ) {
@@ -1110,12 +1394,13 @@ private fun GameCell(
                                     "cancel"
                                 }
                             }
-                            if ((change.position - down.position).getDistance() >
+                            val position = rootPosition(change.position)
+                            if ((position - downRoot).getDistance() >
                                 viewConfiguration.touchSlop
                             ) {
                                 return@withTimeoutOrNull "scroll"
                             }
-                            last = change.position
+                            lastRoot = position
                         }
                     }
                     when (beforeLongPress) {
@@ -1132,6 +1417,19 @@ private fun GameCell(
                     val currentChange = currentEvent.changes
                         .firstOrNull { it.id == down.id }
                     if (currentChange == null || !currentChange.pressed) {
+                        pressed = false
+                        continue
+                    }
+                    if (currentSelecting) {
+                        // No modo selecionar, segurar nao arrasta nem abre a
+                        // janela: so espera soltar.
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                                ?: break
+                            change.consume()
+                            if (!change.pressed) break
+                        }
                         pressed = false
                         continue
                     }
@@ -1154,8 +1452,9 @@ private fun GameCell(
                             canceled = event.type != PointerEventType.Release
                             break
                         }
-                        val delta = change.position - last
-                        last = change.position
+                        val position = rootPosition(change.position)
+                        val delta = position - lastRoot
+                        lastRoot = position
                         total += delta
                         val dragDelta = if (!moved) {
                             if (total.getDistance() > viewConfiguration.touchSlop) {
@@ -1174,31 +1473,39 @@ private fun GameCell(
                         }
                     }
                     pressed = false
-                    currentOnDragEnd()
-                    if (!moved && !canceled) currentOnLongClick()
+                    currentOnDragEnd(moved)
+                    if (!moved && !canceled) {
+                        currentOnLongClick(
+                            iconCoords?.let { coords ->
+                                Rect(
+                                    coords.positionInRoot(),
+                                    Size(
+                                        coords.size.width.toFloat(),
+                                        coords.size.height.toFloat()
+                                    )
+                                )
+                            }
+                        )
+                    }
                 }
             }
-        },
+            },
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(modifier = Modifier.fillMaxWidth().aspectRatio(1f)) {
+        Box(
+            modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                .onGloballyPositioned { iconCoords = it }
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { scaleX = scale; scaleY = scale }
-                    .then(
-                        if (selected) {
-                            Modifier.border(3.dp, Blue, RoundedCornerShape(22.dp))
-                        } else {
-                            Modifier
-                        }
-                    ),
+                    .graphicsLayer { scaleX = scale; scaleY = scale },
                 contentAlignment = Alignment.Center
             ) {
                 val icon = rememberIcon(game)
                 Box(
                     Modifier.fillMaxSize().clip(RoundedCornerShape(22.dp))
-                        .background(palette.menuBg)
+                        .background(palette.press)
                 )
                 if (icon != null) {
                     Image(
@@ -1209,17 +1516,25 @@ private fun GameCell(
                     )
                 }
             }
-            if (selected) {
+            if (selecting) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = 2.dp, y = (-4).dp)
-                        .size(26.dp)
+                        .align(Alignment.TopStart)
+                        .offset(x = 8.dp, y = 8.dp)
+                        .size(27.dp)
                         .clip(CircleShape)
-                        .background(Blue),
+                        .background(
+                            if (selected) Color.White else Color.Black.copy(alpha = 0.28f)
+                        )
+                        .border(2.dp, Color.White, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Filled.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    if (selected) {
+                        Icon(
+                            Icons.Filled.Check, contentDescription = null,
+                            tint = Color(0xFF141419), modifier = Modifier.size(17.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1355,7 +1670,7 @@ private fun GameSheet(
 ) {
     Column(
         modifier = Modifier
-            .width(280.dp)
+            .width(288.dp)
             .shadow(20.dp, RoundedCornerShape(24.dp))
             .clip(RoundedCornerShape(24.dp))
             .background(palette.menuBg)
@@ -1515,7 +1830,7 @@ private fun AddGamesScreen(
                             val icon = rememberIcon(game)
                             Box(
                                 Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp))
-                                    .background(palette.menuBg)
+                                    .background(palette.press)
                             )
                             if (icon != null) {
                                 Image(
