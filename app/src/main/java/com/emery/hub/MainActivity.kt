@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.Process
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -92,6 +94,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -112,6 +115,7 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private var refresh by mutableIntStateOf(0)
+    private var resumedOnce = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -120,7 +124,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        refresh++
+        if (resumedOnce) refresh++ else resumedOnce = true
     }
 }
 
@@ -226,7 +230,7 @@ private fun loadApps(context: Context, prefs: Prefs): List<Game> {
         }
         games += Game(
             pkg = pkg,
-            name = resolve.loadLabel(pm).toString(),
+            name = resolve.loadLabel(pm).toString().ifBlank { pkg },
             icon = iconBitmap(context, appInfo),
             lastPlayed = maxOf(usage[pkg] ?: 0L, prefs.openedAt(pkg)),
             installedAt = installedAt,
@@ -317,7 +321,12 @@ private fun HubApp(refresh: Int) {
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pill by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(pill) {
+    var pillTick by remember { mutableIntStateOf(0) }
+    fun showPill(text: String) {
+        pill = text
+        pillTick++
+    }
+    LaunchedEffect(pill, pillTick) {
         if (pill != null) {
             delay(1800)
             pill = null
@@ -333,9 +342,13 @@ private fun HubApp(refresh: Int) {
                     SortMode.ALPHA -> a.name.lowercase().compareTo(b.name.lowercase())
                     SortMode.PLAYED -> b.lastPlayed.compareTo(a.lastPlayed)
                     SortMode.INSTALLED -> b.installedAt.compareTo(a.installedAt)
-                }
+                }.takeIf { it != 0 }
+                    ?: a.name.lowercase().compareTo(b.name.lowercase())
             }
         )
+    LaunchedEffect(apps) {
+        if (apps != null) selected = selected.intersect(apps.map { it.pkg }.toSet())
+    }
     val shownPkgs = shown.map { it.pkg }.toSet()
     val candidates = all
         .filter { it.pkg !in shownPkgs }
@@ -344,12 +357,28 @@ private fun HubApp(refresh: Int) {
     fun launch(game: Game) {
         val intent = context.packageManager.getLaunchIntentForPackage(game.pkg)
         if (intent == null) {
-            pill = "Não deu para abrir ${game.name}"
+            showPill("Não deu para abrir ${game.name}")
             return
         }
-        prefs.recordOpened(game.pkg)
-        pill = "Abrindo ${game.name}"
-        context.startActivity(intent)
+        try {
+            context.startActivity(intent)
+            prefs.recordOpened(game.pkg)
+            showPill("Abrindo ${game.name}")
+        } catch (e: Exception) {
+            showPill("Não deu para abrir ${game.name}")
+        }
+    }
+
+    BackHandler(enabled = menuOpen || sheetGame != null || addOpen || selecting) {
+        when {
+            addOpen -> addOpen = false
+            sheetGame != null -> sheetGame = null
+            menuOpen -> menuOpen = false
+            selecting -> {
+                selecting = false
+                selected = emptySet()
+            }
+        }
     }
 
     MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
@@ -408,9 +437,13 @@ private fun HubApp(refresh: Int) {
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(Blue)
                                     .clickable {
-                                        context.startActivity(
-                                            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
-                                        )
+                                        try {
+                                            context.startActivity(
+                                                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                                            )
+                                        } catch (e: Exception) {
+                                            showPill("Não deu para abrir as configurações")
+                                        }
                                     }
                                     .padding(horizontal = 16.dp, vertical = 9.dp)
                             ) {
@@ -431,12 +464,12 @@ private fun HubApp(refresh: Int) {
                     Spacer(Modifier.height(22.dp))
 
                     if (apps == null) {
-                        Box(Modifier.fillMaxWidth().padding(top = 60.dp), Alignment.Center) {
+                        Box(Modifier.fillMaxWidth().weight(1f).padding(top = 60.dp), Alignment.TopCenter) {
                             Text("Procurando jogos…", color = palette.muted, fontSize = 15.sp)
                         }
                     } else if (shown.isEmpty()) {
                         Column(
-                            modifier = Modifier.fillMaxWidth().padding(top = 60.dp),
+                            modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 60.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text("Nenhum jogo por aqui ainda.", color = palette.text, fontSize = 16.sp, fontWeight = FontWeight(550))
@@ -451,7 +484,7 @@ private fun HubApp(refresh: Int) {
                             columns = GridCells.Fixed(3),
                             horizontalArrangement = Arrangement.spacedBy(18.dp),
                             verticalArrangement = Arrangement.spacedBy(32.dp),
-                            contentPadding = PaddingValues(bottom = 28.dp),
+                            contentPadding = PaddingValues(bottom = if (selecting) 104.dp else 28.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             items(shown, key = { it.pkg }) { game ->
@@ -519,17 +552,17 @@ private fun HubApp(refresh: Int) {
                             sort = it
                             prefs.sort = it
                             menuOpen = false
-                            pill = when (it) {
+                            showPill(when (it) {
                                 SortMode.ALPHA -> "Ordenado por ordem alfabética"
                                 SortMode.PLAYED -> "Ordenado por jogados recentemente"
                                 SortMode.INSTALLED -> "Ordenado por instalados recentemente"
-                            }
+                            })
                         },
                         onTheme = {
                             dark = it
                             prefs.darkTheme = it
                             menuOpen = false
-                            pill = if (it) "Tema escuro" else "Tema claro"
+                            showPill(if (it) "Tema escuro" else "Tema claro")
                         }
                     )
                 }
@@ -565,21 +598,25 @@ private fun HubApp(refresh: Int) {
                             onPin = {
                                 pinned = if (sheet.pkg in pinned) pinned - sheet.pkg else pinned + sheet.pkg
                                 prefs.savePinned(pinned)
-                                pill = if (sheet.pkg in pinned) {
+                                showPill(if (sheet.pkg in pinned) {
                                     "${sheet.name} fixado no topo"
                                 } else {
                                     "${sheet.name} desafixado"
-                                }
+                                })
                                 sheetGame = null
                             },
                             onInfo = {
                                 sheetGame = null
-                                context.startActivity(
-                                    Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.parse("package:${sheet.pkg}")
+                                try {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.parse("package:${sheet.pkg}")
+                                        )
                                     )
-                                )
+                                } catch (e: Exception) {
+                                    showPill("Não deu para abrir as informações")
+                                }
                             },
                             onRemove = {
                                 hidden = hidden + sheet.pkg
@@ -588,7 +625,7 @@ private fun HubApp(refresh: Int) {
                                 prefs.saveHidden(hidden)
                                 prefs.saveAdded(added)
                                 prefs.savePinned(pinned)
-                                pill = "${sheet.name} removido do e. hub"
+                                showPill("${sheet.name} removido do e. hub")
                                 sheetGame = null
                             },
                             onSelect = {
@@ -598,9 +635,13 @@ private fun HubApp(refresh: Int) {
                             },
                             onUninstall = {
                                 sheetGame = null
-                                context.startActivity(
-                                    Intent(Intent.ACTION_DELETE, Uri.parse("package:${sheet.pkg}"))
-                                )
+                                try {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_DELETE, Uri.parse("package:${sheet.pkg}"))
+                                    )
+                                } catch (e: Exception) {
+                                    showPill("Não deu para desinstalar ${sheet.name}")
+                                }
                             }
                         )
                     }
@@ -652,13 +693,14 @@ private fun HubApp(refresh: Int) {
                     AddGamesScreen(
                         palette = palette,
                         candidates = candidates,
+                        hidden = hidden,
                         onClose = { addOpen = false },
                         onAdd = { game ->
                             added = added + game.pkg
                             hidden = hidden - game.pkg
                             prefs.saveAdded(added)
                             prefs.saveHidden(hidden)
-                            pill = "${game.name} adicionado"
+                            showPill("${game.name} adicionado")
                         }
                     )
                 }
@@ -734,7 +776,7 @@ private fun GameCell(
                 contentAlignment = Alignment.Center
             ) {
                 if (game.icon != null) {
-                    Image(game.icon, contentDescription = game.name, modifier = Modifier.fillMaxSize())
+                    Image(game.icon, contentDescription = game.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 } else {
                     Text(
                         game.name.take(1).uppercase(), color = palette.muted,
@@ -960,6 +1002,7 @@ private fun SheetFoot(
 private fun AddGamesScreen(
     palette: Palette,
     candidates: List<Game>,
+    hidden: Set<String>,
     onClose: () -> Unit,
     onAdd: (Game) -> Unit
 ) {
@@ -972,6 +1015,8 @@ private fun AddGamesScreen(
             .fillMaxSize()
             .background(palette.bg)
             .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 18.dp)
     ) {
         Spacer(Modifier.height(30.dp))
@@ -1044,7 +1089,7 @@ private fun AddGamesScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             if (game.icon != null) {
-                                Image(game.icon, contentDescription = game.name, modifier = Modifier.fillMaxSize())
+                                Image(game.icon, contentDescription = game.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                             } else {
                                 Text(
                                     game.name.take(1).uppercase(), color = palette.muted,
@@ -1060,7 +1105,11 @@ private fun AddGamesScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                if (game.isGameCategory) "Jogo" else "Aplicativo",
+                                when {
+                                    game.pkg in hidden -> "Removido do e. hub"
+                                    game.isGameCategory -> "Jogo"
+                                    else -> "Aplicativo"
+                                },
                                 color = palette.muted, fontSize = 13.sp
                             )
                         }
