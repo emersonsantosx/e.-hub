@@ -264,7 +264,17 @@ private fun lastUsedByPackage(context: Context): Map<String, Long> {
 // dos jogos sem camada de fundo e dos icones legados. Onde a arte nao cobre
 // a borda, o fundo sai da cor da propria borda da arte; onde a borda e
 // transparente, o icone aparece sem moldura nenhuma.
-private fun borderColor(bitmap: Bitmap, inset: Int): Int? {
+//
+// Encaixe na moldura: nem todo jogo entrega a arte preenchendo o quadro.
+// Icone legado com margem transparente, camada de fundo recuada e frente
+// sem fundo apareciam menores que os vizinhos, fora do padrao. Antes de
+// desenhar no tamanho final, uma prova pequena mede onde a arte opaca
+// realmente esta; se ela nao preenche o quadro, o desenho final amplia e
+// centraliza essa area ate encostar na moldura, sem deformar (a escala e a
+// mesma nos dois eixos) e desenhando a arte de novo no tamanho final, para
+// nao perder qualidade ampliando bitmap pronto. Icone que ja preenche o
+// quadro, o caso normal do adaptativo, sai intocado, no recorte do sistema.
+private fun borderColor(bitmap: Bitmap, bounds: android.graphics.Rect): Int? {
     val buckets = HashMap<Int, IntArray>()
     var sampled = 0
     var opaque = 0
@@ -284,73 +294,137 @@ private fun borderColor(bitmap: Bitmap, inset: Int): Int? {
         bucket[2] += g
         bucket[3] += b
     }
-    val max = bitmap.width - 1 - inset
-    var i = inset
-    while (i <= max) {
-        sample(i, inset)
-        sample(i, max)
-        sample(inset, i)
-        sample(max, i)
-        i += 4
+    // Perimetro logo dentro da area da arte: e a cor que o proprio icone
+    // mostra na borda, para preencher o que sobrar da moldura sem inventar
+    // branco. Arte solta sobre transparente tem perimetro transparente e
+    // nao ganha fundo nenhum.
+    val left = minOf(bounds.left + 3, bounds.right - 1)
+    val top = minOf(bounds.top + 3, bounds.bottom - 1)
+    val right = maxOf(bounds.right - 4, left)
+    val bottom = maxOf(bounds.bottom - 4, top)
+    var x = left
+    while (x <= right) {
+        sample(x, top)
+        sample(x, bottom)
+        x += 3
+    }
+    var y = top
+    while (y <= bottom) {
+        sample(left, y)
+        sample(right, y)
+        y += 3
     }
     if (sampled == 0 || opaque < sampled * 0.35f) return null
     val best = buckets.values.maxByOrNull { it[0] } ?: return null
     return android.graphics.Color.rgb(best[1] / best[0], best[2] / best[0], best[3] / best[0])
 }
 
-private fun renderLayer(drawable: android.graphics.drawable.Drawable, size: Int): Bitmap {
-    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-    drawable.setBounds(0, 0, size, size)
-    drawable.draw(Canvas(bitmap))
-    return bitmap
+// Onde a arte opaca realmente esta dentro do quadro, com a direita e a
+// parte de baixo exclusivas. Sombra suave fica abaixo do limiar e nao
+// segura o icone pequeno.
+private fun contentBounds(bitmap: Bitmap): android.graphics.Rect? {
+    var left = bitmap.width
+    var top = bitmap.height
+    var right = -1
+    var bottom = -1
+    var y = 0
+    while (y < bitmap.height) {
+        var x = 0
+        while (x < bitmap.width) {
+            if (android.graphics.Color.alpha(bitmap.getPixel(x, y)) >= 160) {
+                if (x < left) left = x
+                if (x > right) right = x
+                if (y < top) top = y
+                if (y > bottom) bottom = y
+            }
+            x += 2
+        }
+        y += 2
+    }
+    if (right < 0) return null
+    return android.graphics.Rect(
+        maxOf(0, left - 2),
+        maxOf(0, top - 2),
+        minOf(bitmap.width, right + 3),
+        minOf(bitmap.height, bottom + 3)
+    )
+}
+
+private fun drawIconRaw(
+    canvas: Canvas,
+    drawable: android.graphics.drawable.Drawable,
+    size: Int
+) {
+    if (drawable is AdaptiveIconDrawable) {
+        val layer = size * 108 / 72
+        val offset = (size - layer) / 2
+        drawable.background?.let { background ->
+            background.setBounds(offset, offset, offset + layer, offset + layer)
+            background.draw(canvas)
+        }
+        drawable.foreground?.let { foreground ->
+            foreground.setBounds(offset, offset, offset + layer, offset + layer)
+            foreground.draw(canvas)
+        }
+    } else {
+        // Jogo antigo, sem icone adaptativo: proporcao original respeitada,
+        // arte nao quadrada entra inteira sem esticar.
+        val intrinsicWidth = drawable.intrinsicWidth
+        val intrinsicHeight = drawable.intrinsicHeight
+        if (intrinsicWidth > 0 && intrinsicHeight > 0) {
+            val scale = minOf(
+                size / intrinsicWidth.toFloat(),
+                size / intrinsicHeight.toFloat()
+            )
+            val width = (intrinsicWidth * scale).roundToInt().coerceAtLeast(1)
+            val height = (intrinsicHeight * scale).roundToInt().coerceAtLeast(1)
+            val left = (size - width) / 2
+            val top = (size - height) / 2
+            drawable.setBounds(left, top, left + width, top + height)
+        } else {
+            drawable.setBounds(0, 0, size, size)
+        }
+        drawable.draw(canvas)
+    }
 }
 
 private fun renderIcon(drawable: android.graphics.drawable.Drawable): Bitmap {
-    val size = 320
+    // 384 px para uma celula de uns 297 px fisicos no S21 FE: sobra
+    // resolucao para a grade exibir a arte na qualidade dela, sem o custo
+    // de guardar bitmap gigante de cada jogo.
+    val size = 384
+    val probeSize = 192
+    val probe = Bitmap.createBitmap(probeSize, probeSize, Bitmap.Config.ARGB_8888)
+    drawIconRaw(Canvas(probe), drawable, probeSize)
+    val bounds = contentBounds(probe)
+    val fill = bounds?.let { borderColor(probe, it) }
+    probe.recycle()
+
     val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
     val radius = size * 0.195f
     canvas.clipPath(Path().apply {
         addRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), radius, radius, Path.Direction.CW)
     })
-    if (drawable is AdaptiveIconDrawable) {
-        val layer = size * 108 / 72
-        val offset = (size - layer) / 2
-        val background = drawable.background
-        val foreground = drawable.foreground
-        // A borda visivel fica a 18/108 da camada; amostrar ali da a cor que
-        // o proprio icone mostra na borda, para preencher qualquer falha da
-        // camada de fundo sem inventar branco.
-        val edgeInset = (size * 18 / 108f).roundToInt()
-        val fill = when {
-            background != null -> borderColor(renderLayer(background, size), edgeInset)
-            foreground != null -> borderColor(renderLayer(foreground, size), edgeInset)
-            else -> null
-        }
-        if (fill != null) canvas.drawColor(fill)
-        if (background != null) {
-            background.setBounds(offset, offset, offset + layer, offset + layer)
-            background.draw(canvas)
-        }
-        if (foreground != null) {
-            foreground.setBounds(offset, offset, offset + layer, offset + layer)
-            foreground.draw(canvas)
-        }
+    if (fill != null) canvas.drawColor(fill)
+    if (bounds == null) {
+        drawIconRaw(canvas, drawable, size)
+        return bitmap
+    }
+    val widthFraction = bounds.width() / probeSize.toFloat()
+    val heightFraction = bounds.height() / probeSize.toFloat()
+    val fit = (1f / maxOf(widthFraction, heightFraction)).coerceIn(1f, 2.5f)
+    if (fit <= 1.02f) {
+        drawIconRaw(canvas, drawable, size)
     } else {
-        // Jogo antigo, sem icone adaptativo: arte de ponta a ponta, sem o
-        // respiro sobre branco que virava moldura. Arte com margem
-        // transparente entra ampliada e sem fundo forcado.
-        val fill = borderColor(renderLayer(drawable, size), 0)
-        if (fill != null) {
-            canvas.drawColor(fill)
-            drawable.setBounds(0, 0, size, size)
-            drawable.draw(canvas)
-        } else {
-            val scaled = (size * 1.18f).roundToInt()
-            val offset = (size - scaled) / 2
-            drawable.setBounds(offset, offset, offset + scaled, offset + scaled)
-            drawable.draw(canvas)
-        }
+        val centerX = (bounds.left + bounds.width() / 2f) / probeSize
+        val centerY = (bounds.top + bounds.height() / 2f) / probeSize
+        canvas.save()
+        canvas.translate(size / 2f, size / 2f)
+        canvas.scale(fit, fit)
+        canvas.translate(-centerX * size, -centerY * size)
+        drawIconRaw(canvas, drawable, size)
+        canvas.restore()
     }
     return bitmap
 }
@@ -361,7 +435,9 @@ private fun renderIcon(drawable: android.graphics.drawable.Drawable): Bitmap {
 private object IconCache {
     val memory = ConcurrentHashMap<String, ImageBitmap>()
     val locks = ConcurrentHashMap<String, Any>()
-    fun key(game: Game) = "v2-${game.pkg}-${game.updatedAt}"
+    // v3: icones redesenhados em 384 px e encaixados na moldura; o cache
+    // antigo, menor e fora do padrao, e descartado e redesenhado.
+    fun key(game: Game) = "v3-${game.pkg}-${game.updatedAt}"
 }
 
 private fun loadIcon(context: Context, game: Game): ImageBitmap? {
@@ -374,7 +450,11 @@ private fun loadIcon(context: Context, game: Game): ImageBitmap? {
         val file = File(dir, "$key.png")
         try {
             if (file.exists()) {
-                BitmapFactory.decodeFile(file.absolutePath)?.let { cached ->
+                val options = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                    inScaled = false
+                }
+                BitmapFactory.decodeFile(file.absolutePath, options)?.let { cached ->
                     val image = cached.asImageBitmap()
                     IconCache.memory[key] = image
                     return image
@@ -1503,16 +1583,18 @@ private fun GameCell(
                 contentAlignment = Alignment.Center
             ) {
                 val icon = rememberIcon(game)
-                Box(
-                    Modifier.fillMaxSize().clip(RoundedCornerShape(22.dp))
-                        .background(palette.press)
-                )
-                if (icon != null) {
+                if (icon == null) {
+                    Box(
+                        Modifier.fillMaxSize().clip(RoundedCornerShape(22.dp))
+                            .background(palette.press)
+                    )
+                } else {
                     Image(
                         icon, contentDescription = game.name,
                         contentScale = ContentScale.Crop,
                         filterQuality = FilterQuality.High,
                         modifier = Modifier.fillMaxSize()
+                            .clip(RoundedCornerShape(22.dp))
                     )
                 }
             }
@@ -1524,15 +1606,21 @@ private fun GameCell(
                         .size(27.dp)
                         .clip(CircleShape)
                         .background(
-                            if (selected) Color.White else Color.Black.copy(alpha = 0.28f)
+                            // Seletor no azul da identidade emery., nao
+                            // mais branco.
+                            if (selected) EmeryBlue else Color.Black.copy(alpha = 0.28f)
                         )
-                        .border(2.dp, Color.White, CircleShape),
+                        .border(
+                            2.dp,
+                            if (selected) EmeryBlue else Color.White,
+                            CircleShape
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     if (selected) {
                         Icon(
                             Icons.Filled.Check, contentDescription = null,
-                            tint = Color(0xFF141419), modifier = Modifier.size(17.dp)
+                            tint = Color.White, modifier = Modifier.size(17.dp)
                         )
                     }
                 }
@@ -1588,7 +1676,9 @@ private fun HubMenu(
                 SubMenuItem("Alfabética", palette, sort == SortMode.ALPHA) { onSort(SortMode.ALPHA) }
                 SubMenuItem("Jogados recentemente", palette, sort == SortMode.PLAYED) { onSort(SortMode.PLAYED) }
                 SubMenuItem("Instalados recentemente", palette, sort == SortMode.INSTALLED) { onSort(SortMode.INSTALLED) }
-                SubMenuItem("Minha ordem", palette, sort == SortMode.MANUAL) { onSort(SortMode.MANUAL) }
+                // Minha ordem saiu do menu a pedido do Emerson. A ordem
+                // manual guardada continua valendo para quem ja arrastou, e
+                // arrastar de novo volta para ela.
             }
         }
         MenuItem("Tema", palette, chevron = true, expanded = themeOpen) { themeOpen = !themeOpen }
@@ -1828,16 +1918,19 @@ private fun AddGamesScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             val icon = rememberIcon(game)
-                            Box(
-                                Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp))
-                                    .background(palette.press)
-                            )
-                            if (icon != null) {
+                            if (icon == null) {
+                                Box(
+                                    Modifier.fillMaxSize()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.press)
+                                )
+                            } else {
                                 Image(
                                     icon, contentDescription = game.name,
                                     contentScale = ContentScale.Crop,
                                     filterQuality = FilterQuality.High,
                                     modifier = Modifier.fillMaxSize()
+                                        .clip(RoundedCornerShape(10.dp))
                                 )
                             }
                         }
