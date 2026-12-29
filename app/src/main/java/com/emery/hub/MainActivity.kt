@@ -311,9 +311,9 @@ private fun HubApp(refresh: Int) {
     }
     val usageGranted = remember(refresh) { hasUsageAccess(context) }
 
-    var pinned by remember { mutableStateOf(prefs.pinned) }
-    var hidden by remember { mutableStateOf(prefs.hidden) }
-    var added by remember { mutableStateOf(prefs.added) }
+    var pinned by remember { mutableStateOf<Set<String>>(prefs.pinned) }
+    var hidden by remember { mutableStateOf<Set<String>>(prefs.hidden) }
+    var added by remember { mutableStateOf<Set<String>>(prefs.added) }
 
     var menuOpen by remember { mutableStateOf(false) }
     var sheetGame by remember { mutableStateOf<Game?>(null) }
@@ -347,7 +347,8 @@ private fun HubApp(refresh: Int) {
             }
         )
     LaunchedEffect(apps) {
-        if (apps != null) selected = selected.intersect(apps.map { it.pkg }.toSet())
+        val currentApps = apps
+        if (currentApps != null) selected = selected.intersect(currentApps.map { it.pkg }.toSet())
     }
     val shownPkgs = shown.map { it.pkg }.toSet()
     val candidates = all
