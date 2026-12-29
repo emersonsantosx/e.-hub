@@ -16,6 +16,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Process
 import android.provider.Settings
+import android.util.DisplayMetrics
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -435,9 +436,42 @@ private fun renderIcon(drawable: android.graphics.drawable.Drawable): Bitmap {
 private object IconCache {
     val memory = ConcurrentHashMap<String, ImageBitmap>()
     val locks = ConcurrentHashMap<String, Any>()
-    // v3: icones redesenhados em 384 px e encaixados na moldura; o cache
-    // antigo, menor e fora do padrao, e descartado e redesenhado.
-    fun key(game: Game) = "v3-${game.pkg}-${game.updatedAt}"
+    // v4: icones pedidos na maior densidade que o jogo entrega; o cache
+    // antigo, desenhado da arte pequena da densidade da tela e ampliado
+    // para a celula, e descartado e redesenhado.
+    fun key(game: Game) = "v4-${game.pkg}-${game.updatedAt}"
+}
+
+// A arte do icone na maior densidade que o jogo entrega, e nao na
+// densidade da tela. Era isso que deixava os icones borrados, parecendo
+// 360p: getApplicationIcon entrega o icone no tamanho da densidade do
+// aparelho, uns 420 dpi no S21 FE, ou seja, camada de uns 283 px com so
+// 189 px visiveis, e a celula da grade tem uns 297 px fisicos. A arte era
+// ampliada mais de uma vez e meia para preencher a celula. Pedindo a
+// densidade xxxhdpi, a maior que os jogos entregam, a camada vem com
+// 432 px e 288 px visiveis, praticamente o tamanho da celula, e o
+// desenho de 384 px exibido em 297 px preserva esse detalhe. E o mesmo
+// pedido que um launcher faz, LauncherActivityInfo.getIcon(densidade),
+// e a densidade chega nas duas camadas do icone adaptativo. Jogo sem
+// recurso de icone ou qualquer falha cai para o caminho antigo.
+private fun loadIconDrawable(
+    context: Context,
+    pkg: String
+): android.graphics.drawable.Drawable {
+    val pm = context.packageManager
+    try {
+        val appInfo = pm.getApplicationInfo(pkg, 0)
+        if (appInfo.icon != 0) {
+            pm.getResourcesForApplication(appInfo)
+                .getDrawableForDensity(
+                    appInfo.icon, DisplayMetrics.DENSITY_XXXHIGH, null
+                )
+                ?.let { return it }
+        }
+    } catch (e: Exception) {
+        // Cai para o icone na densidade da tela, como antes.
+    }
+    return pm.getApplicationIcon(pkg)
 }
 
 private fun loadIcon(context: Context, game: Game): ImageBitmap? {
@@ -460,7 +494,7 @@ private fun loadIcon(context: Context, game: Game): ImageBitmap? {
                     return image
                 }
             }
-            val drawable = context.packageManager.getApplicationIcon(game.pkg)
+            val drawable = loadIconDrawable(context, game.pkg)
             val bitmap = renderIcon(drawable)
             try {
                 dir.mkdirs()
