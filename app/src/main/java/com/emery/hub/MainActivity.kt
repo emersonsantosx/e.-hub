@@ -696,9 +696,7 @@ private data class Immersion(
     val tappedCenter: Offset,
     val cells: List<ImmersionCell>,
     val chrome: List<Flight>,
-    val brand: Flight,
-    val returning: Boolean = false,
-    val awaitingReturn: Boolean = false
+    val brand: Flight
 )
 
 private val OUT_OFF = floatArrayOf(0f, .18f, .38f, .58f, .78f, 1f)
@@ -931,7 +929,15 @@ private fun HubApp(refresh: Int) {
         }
     }
 
-    val apps by produceState<List<Game>?>(null, refresh) {
+    // A lista so recarrega fora do efeito de imersao. Antes, voltar do
+    // jogo disparava a recarga no meio da convergencia: a grade
+    // recomponha, reordenava pela ultima vez jogado e os icones eram
+    // pre-carregados enquanto os icones voavam de volta, e era isso que
+    // travava o fim da volta. A recarga espera o efeito terminar; a
+    // reordenacao entao acontece com a grade parada, deslizando pelo
+    // animateItem, sem salto seco.
+    var appsRefresh by remember { mutableIntStateOf(refresh) }
+    val apps by produceState<List<Game>?>(null, appsRefresh) {
         value = withContext(Dispatchers.IO) { loadApps(context, prefs) }
     }
     val usageGranted = remember(refresh) { hasUsageAccess(context) }
@@ -1026,6 +1032,17 @@ private fun HubApp(refresh: Int) {
     // movimento nao recompor a tela a cada quadro.
     val cellRects = remember { HashMap<String, Rect>() }
     var immersion by remember { mutableStateOf<Immersion?>(null) }
+    // Sentido do efeito e espera da volta moram fora do objeto do
+    // efeito: trocar o objeto no fim da abertura e no comeco da volta
+    // recomponha a tela inteira bem no quadro final, e era parte da
+    // travada. Lidos so dentro dos graphicsLayer, eles invalidam so a
+    // camada, sem recompor grade nem icones voando.
+    var immersionReturning by remember { mutableStateOf(false) }
+    var immersionAwaiting by remember { mutableStateOf(false) }
+    // Refresh do momento da abertura: a convergencia so roda quando o
+    // refresh muda, ou seja, quando o e. hub volta para a frente. Sem
+    // isso, armar a espera antes do efeito dispararia a volta na hora.
+    var immersionAwaitingRefresh by remember { mutableIntStateOf(-1) }
     val immersionProgress = remember { Animatable(0f) }
     var overlayAlpha by remember { mutableFloatStateOf(1f) }
     var hubResumed by remember { mutableStateOf(true) }
@@ -1209,9 +1226,9 @@ private fun HubApp(refresh: Int) {
     // grade real reaparece num desvanecer curto, para uma eventual
     // reordenacao pela ultima vez jogado nao dar salto seco.
     fun returnFromImmersion() {
-        val current = immersion ?: return
-        if (current.returning) return
-        immersion = current.copy(returning = true, awaitingReturn = false)
+        if (immersion == null || immersionReturning) return
+        immersionReturning = true
+        immersionAwaiting = false
         scope.launch {
             immersionProgress.snapTo(0f)
             immersionProgress.animateTo(1f, tween(430, easing = LinearEasing))
@@ -1224,13 +1241,20 @@ private fun HubApp(refresh: Int) {
                 overlayAlpha = 1f - t
             }
             immersion = null
+            immersionReturning = false
             overlayAlpha = 1f
         }
     }
 
-    // Ao voltar para o e. hub depois do jogo, a convergencia roda.
-    LaunchedEffect(refresh) {
-        if (immersion?.awaitingReturn == true) returnFromImmersion()
+    // Ao voltar para o e. hub depois do jogo, a convergencia roda. A
+    // recarga da lista espera o efeito acabar, para nao competir com a
+    // convergencia; fora do efeito, recarrega na hora como antes.
+    LaunchedEffect(refresh, immersion) {
+        if (immersionAwaiting && refresh != immersionAwaitingRefresh) {
+            returnFromImmersion()
+        } else if (immersion == null) {
+            appsRefresh = refresh
+        }
     }
 
     fun launch(game: Game) {
@@ -1325,6 +1349,13 @@ private fun HubApp(refresh: Int) {
         }
         pill = null
         overlayAlpha = 1f
+        immersionReturning = false
+        // Registrar a abertura e armar a espera antes do efeito: no
+        // quadro final sobra so o startActivity, sem trabalho extra na
+        // thread principal competindo com a troca de janela.
+        prefs.recordOpened(game.pkg)
+        immersionAwaiting = true
+        immersionAwaitingRefresh = refresh
         immersion = Immersion(
             tappedCenter = tappedCenter,
             cells = cells,
@@ -1337,13 +1368,11 @@ private fun HubApp(refresh: Int) {
             immersionProgress.animateTo(1f, tween(460, easing = LinearEasing))
             try {
                 context.startActivity(intent, options)
-                prefs.recordOpened(game.pkg)
-                immersion = immersion?.copy(awaitingReturn = true)
                 // Seguranca: se o jogo nao chegou a abrir e o e. hub
                 // continuou na frente, converge de volta em vez de ficar
                 // preso no fundo escuro.
                 delay(1500)
-                if (immersion?.awaitingReturn == true && hubResumed) {
+                if (immersionAwaiting && hubResumed) {
                     returnFromImmersion()
                 }
             } catch (e: Exception) {
@@ -1382,7 +1411,7 @@ private fun HubApp(refresh: Int) {
                         .graphicsLayer {
                             val current = immersion
                             alpha = if (current == null) 0f else
-                                veilAlpha(immersionProgress.value, current.returning) *
+                                veilAlpha(immersionProgress.value, immersionReturning) *
                                     overlayAlpha
                         }
                         .background(Color(0xFF0B0B10))
@@ -1394,7 +1423,7 @@ private fun HubApp(refresh: Int) {
                             val current = immersion
                             if (current != null && rootSize.width > 0) {
                                 val zoom = screenZoom(
-                                    immersionProgress.value, current.returning
+                                    immersionProgress.value, immersionReturning
                                 )
                                 scaleX = zoom
                                 scaleY = zoom
@@ -1414,7 +1443,7 @@ private fun HubApp(refresh: Int) {
                             if (current != null) {
                                 applyFlight(
                                     current.chrome[0], immersionProgress.value,
-                                    current.returning, tapped = false,
+                                    immersionReturning, tapped = false,
                                     camera = rootSize.width * 2.19f
                                 )
                             }
@@ -1458,7 +1487,7 @@ private fun HubApp(refresh: Int) {
                                         applyFlight(
                                             current.chrome[1],
                                             immersionProgress.value,
-                                            current.returning, tapped = false,
+                                            immersionReturning, tapped = false,
                                             camera = rootSize.width * 2.19f
                                         )
                                     }
@@ -1503,7 +1532,7 @@ private fun HubApp(refresh: Int) {
                                 applyFlight(
                                     current.chrome[if (usageGranted) 2 else 1],
                                     immersionProgress.value,
-                                    current.returning, tapped = false,
+                                    immersionReturning, tapped = false,
                                     camera = rootSize.width * 2.19f
                                 )
                             }
@@ -1652,7 +1681,7 @@ private fun HubApp(refresh: Int) {
                                                 applyFlight(
                                                     current.brand,
                                                     immersionProgress.value,
-                                                    current.returning,
+                                                    immersionReturning,
                                                     tapped = false,
                                                     camera = rootSize.width * 2.19f
                                                 )
@@ -1727,7 +1756,7 @@ private fun HubApp(refresh: Int) {
                             .graphicsLayer {
                                 val zoom = screenZoom(
                                     immersionProgress.value,
-                                    currentImmersion.returning
+                                    immersionReturning
                                 )
                                 scaleX = zoom
                                 scaleY = zoom
@@ -1761,7 +1790,7 @@ private fun HubApp(refresh: Int) {
                                         applyFlight(
                                             cell.flight,
                                             immersionProgress.value,
-                                            currentImmersion.returning,
+                                            immersionReturning,
                                             tapped = cell.tapped,
                                             camera = rootSize.width * 2.19f
                                         )
@@ -1785,7 +1814,12 @@ private fun HubApp(refresh: Int) {
                                                 icon,
                                                 contentDescription = cell.game.name,
                                                 contentScale = ContentScale.Crop,
-                                                filterQuality = FilterQuality.High,
+                                                // Em voo, filtro medio:
+                                                // o alto em escala
+                                                // grande custava GPU
+                                                // bem no fim do avanco,
+                                                // com os icones maiores.
+                                                filterQuality = FilterQuality.Medium,
                                                 modifier = Modifier.fillMaxSize()
                                                     .clip(RoundedCornerShape(22.dp))
                                             )
