@@ -34,6 +34,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -105,8 +106,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.awaitFirstDown
-import androidx.compose.ui.input.pointer.changedToUpOrCanceled
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -1099,7 +1098,10 @@ private fun GameCell(
                             val event = awaitPointerEvent(PointerEventPass.Main)
                             val change = event.changes.firstOrNull { it.id == down.id }
                                 ?: return@withTimeoutOrNull "cancel"
-                            if (change.changedToUpOrCanceled()) {
+                            // Soltou ou cancelou: pressed vira falso nos
+                            // dois casos. changedToUpOrCanceled nao existe
+                            // na API publica do Compose e quebrou o build.
+                            if (!change.pressed) {
                                 return@withTimeoutOrNull if (
                                     event.type == PointerEventType.Release
                                 ) {
@@ -1129,7 +1131,7 @@ private fun GameCell(
                     }
                     val currentChange = currentEvent.changes
                         .firstOrNull { it.id == down.id }
-                    if (currentChange == null || currentChange.changedToUpOrCanceled()) {
+                    if (currentChange == null || !currentChange.pressed) {
                         pressed = false
                         continue
                     }
@@ -1148,7 +1150,7 @@ private fun GameCell(
                             break
                         }
                         change.consume()
-                        if (change.changedToUpOrCanceled()) {
+                        if (!change.pressed) {
                             canceled = event.type != PointerEventType.Release
                             break
                         }
