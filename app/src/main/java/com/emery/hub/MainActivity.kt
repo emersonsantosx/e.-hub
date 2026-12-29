@@ -30,14 +30,12 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -61,6 +59,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -83,6 +82,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -90,6 +90,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,18 +101,29 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.awaitFirstDown
+import androidx.compose.ui.input.pointer.changedToUpOrCanceled
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -119,6 +131,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -152,7 +165,7 @@ private data class Game(
     val isGameCategory: Boolean
 )
 
-private enum class SortMode { ALPHA, PLAYED, INSTALLED }
+private enum class SortMode { ALPHA, PLAYED, INSTALLED, MANUAL }
 
 private enum class ThemeMode { LIGHT, DARK, SYSTEM }
 
@@ -182,6 +195,18 @@ private class Prefs(context: Context) {
     fun savePinned(v: Set<String>) = saveSet("pinned", v)
     fun saveHidden(v: Set<String>) = saveSet("hidden", v)
     fun saveAdded(v: Set<String>) = saveSet("added", v)
+
+    // Ordem manual do arrastar para organizar. Nome de pacote nao leva
+    // virgula, entao a lista inteira cabe numa unica preferencia.
+    val manualOrder: List<String>
+        get() = sp.getString("manualOrder", "")
+            ?.split(',')
+            ?.filter { it.isNotBlank() }
+            ?.distinct()
+            ?: emptyList()
+
+    fun saveManualOrder(v: List<String>) =
+        sp.edit().putString("manualOrder", v.distinct().joinToString(",")).apply()
 
     fun openedAt(pkg: String): Long = sp.getLong("opened:$pkg", 0L)
     fun recordOpened(pkg: String) =
@@ -406,6 +431,9 @@ private val LightPalette = Palette(
 
 private val Blue = Color(0xFF3B82F6)
 
+// Azul da identidade emery., o mesmo do ry no logo.
+private val EmeryBlue = Color(0xFF0066FF)
+
 // ---------------------------------------------------------------- tela
 
 @Composable
@@ -440,6 +468,11 @@ private fun HubApp(refresh: Int) {
     var pinned by remember { mutableStateOf<Set<String>>(prefs.pinned) }
     var hidden by remember { mutableStateOf<Set<String>>(prefs.hidden) }
     var added by remember { mutableStateOf<Set<String>>(prefs.added) }
+    var manualOrder by remember { mutableStateOf(prefs.manualOrder) }
+    val gridState = rememberLazyGridState()
+    val density = LocalDensity.current
+    var draggingPkg by remember { mutableStateOf<String?>(null) }
+    var dragOffset by remember { mutableStateOf(Offset.Zero) }
 
     var menuOpen by remember { mutableStateOf(false) }
     var sheetGame by remember { mutableStateOf<Game?>(null) }
@@ -460,6 +493,9 @@ private fun HubApp(refresh: Int) {
     }
 
     val all = apps ?: emptyList()
+    val manualIndex = remember(manualOrder) {
+        manualOrder.withIndex().associate { it.value to it.index }
+    }
     val shown = all
         .filter { (it.isGameCategory || it.pkg in added) && it.pkg !in hidden }
         .sortedWith(
@@ -468,10 +504,98 @@ private fun HubApp(refresh: Int) {
                     SortMode.ALPHA -> a.name.lowercase().compareTo(b.name.lowercase())
                     SortMode.PLAYED -> b.lastPlayed.compareTo(a.lastPlayed)
                     SortMode.INSTALLED -> b.installedAt.compareTo(a.installedAt)
+                    SortMode.MANUAL -> {
+                        val aIndex = manualIndex[a.pkg] ?: Int.MAX_VALUE
+                        val bIndex = manualIndex[b.pkg] ?: Int.MAX_VALUE
+                        aIndex.compareTo(bIndex).takeIf { it != 0 }
+                            ?: b.lastPlayed.compareTo(a.lastPlayed)
+                    }
                 }.takeIf { it != 0 }
                     ?: a.name.lowercase().compareTo(b.name.lowercase())
             }
         )
+    // Arrastar para organizar: a primeira troca de lugar nasce da ordem que
+    // esta na tela e vira a ordem manual guardada. Fixado continua no topo,
+    // entao o arrasto so troca de lugar dentro do mesmo grupo, fixados entre
+    // si e os demais entre si.
+    fun moveDraggedTo(targetPkg: String): Boolean {
+        val dragPkg = draggingPkg ?: return false
+        if (dragPkg == targetPkg) return false
+        val dragGame = shown.firstOrNull { it.pkg == dragPkg } ?: return false
+        val targetGame = shown.firstOrNull { it.pkg == targetPkg } ?: return false
+        if ((dragGame.pkg in pinned) != (targetGame.pkg in pinned)) return false
+
+        val visible = gridState.layoutInfo.visibleItemsInfo
+        val dragInfo = visible.firstOrNull { it.key == dragPkg }
+        val targetInfo = visible.firstOrNull { it.key == targetPkg }
+
+        val order = manualOrder.distinct().toMutableList()
+        shown.forEach { if (it.pkg !in order) order.add(it.pkg) }
+        val from = order.indexOf(dragPkg)
+        val to = order.indexOf(targetPkg)
+        if (from < 0 || to < 0 || from == to) return false
+        order.add(to, order.removeAt(from))
+        manualOrder = order
+        prefs.saveManualOrder(order)
+        if (sort != SortMode.MANUAL) {
+            sort = SortMode.MANUAL
+            prefs.sort = SortMode.MANUAL
+        }
+        // O item muda de casa na grade; compensar o deslocamento mantem o
+        // icone parado debaixo do dedo, sem pulo.
+        if (dragInfo != null && targetInfo != null) {
+            dragOffset += Offset(
+                (dragInfo.offset.x - targetInfo.offset.x).toFloat(),
+                (dragInfo.offset.y - targetInfo.offset.y).toFloat()
+            )
+        }
+        return true
+    }
+
+    fun updateDragTarget(): Boolean {
+        val dragPkg = draggingPkg ?: return false
+        val visible = gridState.layoutInfo.visibleItemsInfo
+        val dragInfo = visible.firstOrNull { it.key == dragPkg } ?: return false
+        val center = Offset(
+            dragInfo.offset.x + dragInfo.size.width / 2f + dragOffset.x,
+            dragInfo.offset.y + dragInfo.size.height / 2f + dragOffset.y
+        )
+        val target = visible.firstOrNull { item ->
+            item.key is String && item.key != dragPkg &&
+                center.x >= item.offset.x && center.x < item.offset.x + item.size.width &&
+                center.y >= item.offset.y && center.y < item.offset.y + item.size.height
+        } ?: return false
+        return moveDraggedTo(target.key as String)
+    }
+
+    // Segurar o jogo perto da borda rola a grade sozinho, para dar para
+    // organizar tambem os jogos que estao fora da tela.
+    LaunchedEffect(draggingPkg) {
+        if (draggingPkg == null) return@LaunchedEffect
+        val edge = with(density) { 88.dp.toPx() }
+        while (true) {
+            delay(16)
+            val dragPkg = draggingPkg ?: break
+            val dragInfo = gridState.layoutInfo.visibleItemsInfo
+                .firstOrNull { it.key == dragPkg } ?: continue
+            val centerY = dragInfo.offset.y + dragInfo.size.height / 2f + dragOffset.y
+            val viewport = gridState.layoutInfo.viewportSize.height.toFloat()
+            val delta = when {
+                centerY < edge -> -((edge - centerY) / edge * 18f).coerceIn(2f, 18f)
+                centerY > viewport - edge ->
+                    ((centerY - (viewport - edge)) / edge * 18f).coerceIn(2f, 18f)
+                else -> 0f
+            }
+            if (delta != 0f) {
+                val consumed = gridState.scrollBy(delta)
+                if (consumed != 0f) {
+                    dragOffset = dragOffset.copy(y = dragOffset.y + consumed)
+                    updateDragTarget()
+                }
+            }
+        }
+    }
+
     LaunchedEffect(apps) {
         val currentApps = apps
         if (currentApps != null) {
@@ -621,6 +745,7 @@ private fun HubApp(refresh: Int) {
                         }
                     } else {
                         LazyVerticalGrid(
+                            state = gridState,
                             columns = GridCells.Fixed(3),
                             horizontalArrangement = Arrangement.spacedBy(18.dp),
                             verticalArrangement = Arrangement.spacedBy(32.dp),
@@ -628,12 +753,25 @@ private fun HubApp(refresh: Int) {
                             modifier = Modifier.weight(1f)
                         ) {
                             items(shown, key = { it.pkg }) { game ->
+                                val dragging = game.pkg == draggingPkg
                                 GameCell(
                                     game = game,
                                     palette = palette,
                                     pinned = game.pkg in pinned,
                                     selected = game.pkg in selected,
-                                    modifier = Modifier.animateItem(),
+                                    dragging = dragging,
+                                    modifier = if (dragging) {
+                                        Modifier
+                                            .zIndex(2f)
+                                            .graphicsLayer {
+                                                translationX = dragOffset.x
+                                                translationY = dragOffset.y
+                                                scaleX = 1.05f
+                                                scaleY = 1.05f
+                                            }
+                                    } else {
+                                        Modifier.animateItem()
+                                    },
                                     onClick = {
                                         if (selecting) {
                                             selected = if (game.pkg in selected) {
@@ -645,17 +783,55 @@ private fun HubApp(refresh: Int) {
                                             launch(game)
                                         }
                                     },
-                                    onLongClick = { if (!selecting) sheetGame = game }
+                                    onLongClick = { if (!selecting) sheetGame = game },
+                                    onDragStart = {
+                                        draggingPkg = game.pkg
+                                        dragOffset = Offset.Zero
+                                    },
+                                    onDrag = { delta ->
+                                        dragOffset += delta
+                                        updateDragTarget()
+                                    },
+                                    onDragEnd = {
+                                        draggingPkg = null
+                                        dragOffset = Offset.Zero
+                                    }
                                 )
                             }
                             item(span = { GridItemSpan(maxLineSpan) }) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().navigationBarsPadding()
-                                        .padding(top = 6.dp, bottom = 4.dp),
+                                        .padding(top = 10.dp, bottom = 8.dp),
                                     horizontalArrangement = Arrangement.Center
                                 ) {
-                                    Text("emery", color = palette.faint, fontSize = 13.sp, fontWeight = FontWeight(550))
-                                    Text(".", color = Blue, fontSize = 13.sp, fontWeight = FontWeight(550))
+                                    // Marca emery. no desenho aprovado, igual
+                                    // a secao Sobre do e. music: eme leve, ry
+                                    // azul #0066FF e o ponto preto no tema
+                                    // claro, branco no escuro, nunca azul.
+                                    Text(
+                                        buildAnnotatedString {
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = palette.text,
+                                                    fontWeight = FontWeight.Light
+                                                )
+                                            ) { append("eme") }
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = EmeryBlue,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            ) { append("ry") }
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = if (dark) Color.White else Color.Black,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            ) { append(".") }
+                                        },
+                                        fontSize = 20.sp,
+                                        letterSpacing = (-0.7).sp
+                                    )
                                 }
                             }
                         }
@@ -698,6 +874,7 @@ private fun HubApp(refresh: Int) {
                                 SortMode.ALPHA -> "Ordenado por ordem alfabética"
                                 SortMode.PLAYED -> "Ordenado por jogados recentemente"
                                 SortMode.INSTALLED -> "Ordenado por instalados recentemente"
+                                SortMode.MANUAL -> "Ordenado pela minha ordem"
                             })
                         },
                         onTheme = {
@@ -877,31 +1054,129 @@ private fun HubApp(refresh: Int) {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GameCell(
     game: Game,
     palette: Palette,
     pinned: Boolean,
     selected: Boolean,
+    dragging: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
-    onLongClick: () -> Unit
+    onLongClick: () -> Unit,
+    onDragStart: () -> Unit,
+    onDrag: (Offset) -> Boolean,
+    onDragEnd: () -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.93f else 1f, tween(180), label = "press")
+    var pressed by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        if (pressed && !dragging) 0.93f else 1f, tween(180), label = "press"
+    )
+    val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnLongClick by rememberUpdatedState(onLongClick)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDrag by rememberUpdatedState(onDrag)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentDragging by rememberUpdatedState(dragging)
+    DisposableEffect(game.pkg) {
+        onDispose { if (currentDragging) currentOnDragEnd() }
+    }
     Column(
-        modifier = modifier.combinedClickable(
-            interactionSource = interaction,
-            indication = null,
-            onClick = onClick,
-            onLongClick = {
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                onLongClick()
+        modifier = modifier.pointerInput(game.pkg) {
+            // Um gesto so para tocar, segurar e arrastar: toque curto abre,
+            // segurar e soltar abre a janela, segurar e arrastar organiza.
+            // Antes de segurar, nada e consumido e a grade rola normal.
+            awaitPointerEventScope {
+                while (true) {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    pressed = true
+                    var last = down.position
+                    val beforeLongPress = withTimeoutOrNull(
+                        viewConfiguration.longPressTimeoutMillis
+                    ) {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                                ?: return@withTimeoutOrNull "cancel"
+                            if (change.changedToUpOrCanceled()) {
+                                return@withTimeoutOrNull if (
+                                    event.type == PointerEventType.Release
+                                ) {
+                                    "tap"
+                                } else {
+                                    "cancel"
+                                }
+                            }
+                            if ((change.position - down.position).getDistance() >
+                                viewConfiguration.touchSlop
+                            ) {
+                                return@withTimeoutOrNull "scroll"
+                            }
+                            last = change.position
+                        }
+                    }
+                    when (beforeLongPress) {
+                        "tap" -> {
+                            pressed = false
+                            currentOnClick()
+                            continue
+                        }
+                        "scroll", "cancel" -> {
+                            pressed = false
+                            continue
+                        }
+                    }
+                    val currentChange = currentEvent.changes
+                        .firstOrNull { it.id == down.id }
+                    if (currentChange == null || currentChange.changedToUpOrCanceled()) {
+                        pressed = false
+                        continue
+                    }
+                    // Segurou: daqui em diante o toque e do arrasto, a grade
+                    // nao rola por baixo do dedo.
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    currentOnDragStart()
+                    var total = Offset.Zero
+                    var moved = false
+                    var canceled = false
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change == null) {
+                            canceled = true
+                            break
+                        }
+                        change.consume()
+                        if (change.changedToUpOrCanceled()) {
+                            canceled = event.type != PointerEventType.Release
+                            break
+                        }
+                        val delta = change.position - last
+                        last = change.position
+                        total += delta
+                        val dragDelta = if (!moved) {
+                            if (total.getDistance() > viewConfiguration.touchSlop) {
+                                moved = true
+                                total
+                            } else {
+                                Offset.Zero
+                            }
+                        } else {
+                            delta
+                        }
+                        if (moved && currentOnDrag(dragDelta)) {
+                            haptics.performHapticFeedback(
+                                HapticFeedbackType.TextHandleMove
+                            )
+                        }
+                    }
+                    pressed = false
+                    currentOnDragEnd()
+                    if (!moved && !canceled) currentOnLongClick()
+                }
             }
-        ),
+        },
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(modifier = Modifier.fillMaxWidth().aspectRatio(1f)) {
@@ -996,6 +1271,7 @@ private fun HubMenu(
                 SubMenuItem("Alfabética", palette, sort == SortMode.ALPHA) { onSort(SortMode.ALPHA) }
                 SubMenuItem("Jogados recentemente", palette, sort == SortMode.PLAYED) { onSort(SortMode.PLAYED) }
                 SubMenuItem("Instalados recentemente", palette, sort == SortMode.INSTALLED) { onSort(SortMode.INSTALLED) }
+                SubMenuItem("Minha ordem", palette, sort == SortMode.MANUAL) { onSort(SortMode.MANUAL) }
             }
         }
         MenuItem("Tema", palette, chevron = true, expanded = themeOpen) { themeOpen = !themeOpen }
@@ -1077,28 +1353,28 @@ private fun GameSheet(
 ) {
     Column(
         modifier = Modifier
-            .width(348.dp)
-            .shadow(28.dp, RoundedCornerShape(28.dp))
-            .clip(RoundedCornerShape(28.dp))
+            .width(280.dp)
+            .shadow(20.dp, RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(24.dp))
             .background(palette.menuBg)
-            .border(1.dp, palette.menuLine, RoundedCornerShape(28.dp))
-            .padding(start = 10.dp, end = 10.dp, top = 22.dp, bottom = 10.dp)
+            .border(1.dp, palette.menuLine, RoundedCornerShape(24.dp))
+            .padding(start = 8.dp, end = 8.dp, top = 16.dp, bottom = 8.dp)
     ) {
         Text(
-            game.name, color = palette.text, fontSize = 20.sp, fontWeight = FontWeight(650),
+            game.name, color = palette.text, fontSize = 17.5.sp, fontWeight = FontWeight(650),
             textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp)
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp)
         )
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(8.dp))
         SheetItem(
             if (pinned) "Desafixar do topo" else "Fixar no topo",
             Icons.Filled.PushPin, palette, onPin
         )
         SheetItem("Informações", Icons.Filled.Info, palette, onInfo)
         SheetItem("Remover do e. hub", Icons.Filled.Delete, palette, onRemove)
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(4.dp))
         Box(Modifier.fillMaxWidth().height(1.dp).background(palette.menuLine))
-        Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
             SheetFoot("Selecionar", Icons.Filled.CheckCircle, palette, Modifier.weight(1f), onSelect)
             SheetFoot("Desinstalar", Icons.Filled.RemoveCircleOutline, palette, Modifier.weight(1f), onUninstall)
         }
@@ -1115,14 +1391,14 @@ private fun SheetItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(13.dp))
             .clickable { onClick() }
-            .padding(horizontal = 18.dp, vertical = 15.dp),
+            .padding(horizontal = 15.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(icon, contentDescription = null, tint = palette.text, modifier = Modifier.size(24.dp))
-        Spacer(Modifier.width(18.dp))
-        Text(label, color = palette.text, fontSize = 16.5.sp, fontWeight = FontWeight(500))
+        Icon(icon, contentDescription = null, tint = palette.text, modifier = Modifier.size(21.dp))
+        Spacer(Modifier.width(14.dp))
+        Text(label, color = palette.text, fontSize = 15.sp, fontWeight = FontWeight(500))
     }
 }
 
@@ -1136,14 +1412,14 @@ private fun SheetFoot(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(13.dp))
             .clickable { onClick() }
-            .padding(vertical = 10.dp),
+            .padding(vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Icon(icon, contentDescription = null, tint = palette.text, modifier = Modifier.size(24.dp))
-        Spacer(Modifier.height(5.dp))
-        Text(label, color = palette.text, fontSize = 13.5.sp, fontWeight = FontWeight(550))
+        Icon(icon, contentDescription = null, tint = palette.text, modifier = Modifier.size(21.dp))
+        Spacer(Modifier.height(3.dp))
+        Text(label, color = palette.text, fontSize = 12.5.sp, fontWeight = FontWeight(550))
     }
 }
 

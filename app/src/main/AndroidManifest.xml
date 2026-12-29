@@ -9,6 +9,12 @@
         tools:ignore="ProtectedPermissions"
         xmlns:tools="http://schemas.android.com/tools" />
 
+    <!-- Pedir a desinstalacao de um jogo pela janela ao segurar.
+         Sem esta permissao o Android 9 em diante fecha a tela de
+         desinstalar sem mostrar nada. E permissao normal, liberada
+         na instalacao, e o sistema sempre pede confirmacao. -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
     <!-- Enxergar os aplicativos que abrem pela tela inicial, para
          detectar os jogos instalados e oferecer o Adicionar jogos. -->
     <queries>
