@@ -1105,10 +1105,21 @@ private fun HubApp(refresh: Int) {
                                         .padding(top = 10.dp, bottom = 8.dp),
                                     horizontalArrangement = Arrangement.Center
                                 ) {
-                                    // Marca emery. no desenho aprovado, igual
-                                    // a secao Sobre do e. music: eme leve, ry
-                                    // azul #0066FF e o ponto preto no tema
-                                    // claro, branco no escuro, nunca azul.
+                                    var cursorVisible by remember { mutableStateOf(true) }
+                                    LaunchedEffect(Unit) {
+                                        while (true) {
+                                            delay(400)
+                                            cursorVisible = !cursorVisible
+                                        }
+                                    }
+                                    // Marca emery.| no desenho da identidade,
+                                    // igual a secao Sobre do e. music: eme
+                                    // leve, ry azul #0066FF, ponto preto no
+                                    // tema claro e branco no escuro, nunca
+                                    // azul, e o cursor cinza #999, leve e um
+                                    // pouco menor, depois de um espaco fino
+                                    // proporcional, piscando no ciclo de 0,8 s
+                                    // da identidade.
                                     Text(
                                         buildAnnotatedString {
                                             withStyle(
@@ -1129,6 +1140,15 @@ private fun HubApp(refresh: Int) {
                                                     fontWeight = FontWeight.Medium
                                                 )
                                             ) { append(".") }
+                                            withStyle(
+                                                SpanStyle(
+                                                    color = Color(0xFF999999).copy(
+                                                        alpha = if (cursorVisible) 1f else 0f
+                                                    ),
+                                                    fontWeight = FontWeight.Light,
+                                                    fontSize = 17.14.sp
+                                                )
+                                            ) { append("\u2009|") }
                                         },
                                         fontSize = 20.sp,
                                         letterSpacing = (-0.7).sp,
