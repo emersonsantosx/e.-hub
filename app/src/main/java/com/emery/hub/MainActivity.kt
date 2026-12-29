@@ -1,0 +1,1073 @@
+package com.emery.hub
+
+import android.app.AppOpsManager
+import android.app.usage.UsageStatsManager
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.ApplicationInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.net.Uri
+import android.os.Bundle
+import android.os.Process
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.RemoveCircleOutline
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+
+class MainActivity : ComponentActivity() {
+    private var refresh by mutableIntStateOf(0)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { HubApp(refresh) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refresh++
+    }
+}
+
+// ---------------------------------------------------------------- dados
+
+private data class Game(
+    val pkg: String,
+    val name: String,
+    val icon: ImageBitmap?,
+    val lastPlayed: Long,
+    val installedAt: Long,
+    val isGameCategory: Boolean
+)
+
+private enum class SortMode { ALPHA, PLAYED, INSTALLED }
+
+private class Prefs(context: Context) {
+    private val sp: SharedPreferences = context.getSharedPreferences("ehub", Context.MODE_PRIVATE)
+
+    var darkTheme: Boolean
+        get() = sp.getBoolean("dark", true)
+        set(v) = sp.edit().putBoolean("dark", v).apply()
+
+    var sort: SortMode
+        get() = runCatching { SortMode.valueOf(sp.getString("sort", "PLAYED")!!) }
+            .getOrDefault(SortMode.PLAYED)
+        set(v) = sp.edit().putString("sort", v.name).apply()
+
+    private fun set(key: String): MutableSet<String> =
+        (sp.getStringSet(key, emptySet()) ?: emptySet()).toMutableSet()
+
+    private fun saveSet(key: String, value: Set<String>) =
+        sp.edit().putStringSet(key, value).apply()
+
+    val pinned: MutableSet<String> get() = set("pinned")
+    val hidden: MutableSet<String> get() = set("hidden")
+    val added: MutableSet<String> get() = set("added")
+
+    fun savePinned(v: Set<String>) = saveSet("pinned", v)
+    fun saveHidden(v: Set<String>) = saveSet("hidden", v)
+    fun saveAdded(v: Set<String>) = saveSet("added", v)
+
+    fun openedAt(pkg: String): Long = sp.getLong("opened:$pkg", 0L)
+    fun recordOpened(pkg: String) =
+        sp.edit().putLong("opened:$pkg", System.currentTimeMillis()).apply()
+}
+
+private fun hasUsageAccess(context: Context): Boolean {
+    val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+    val mode = if (android.os.Build.VERSION.SDK_INT >= 29) {
+        appOps.unsafeCheckOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName
+        )
+    } else {
+        @Suppress("DEPRECATION")
+        appOps.checkOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName
+        )
+    }
+    return mode == AppOpsManager.MODE_ALLOWED
+}
+
+private fun lastUsedByPackage(context: Context): Map<String, Long> {
+    if (!hasUsageAccess(context)) return emptyMap()
+    val manager = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+    val end = System.currentTimeMillis()
+    val begin = end - 365L * 24 * 60 * 60 * 1000
+    return try {
+        manager.queryUsageStats(UsageStatsManager.INTERVAL_BEST, begin, end)
+            .groupBy { it.packageName }
+            .mapValues { (_, stats) -> stats.maxOf { it.lastTimeUsed } }
+    } catch (e: Exception) {
+        emptyMap()
+    }
+}
+
+private fun iconBitmap(context: Context, appInfo: ApplicationInfo): ImageBitmap? = try {
+    val drawable = appInfo.loadIcon(context.packageManager)
+    val size = 192
+    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    drawable.setBounds(0, 0, size, size)
+    drawable.draw(canvas)
+    bitmap.asImageBitmap()
+} catch (e: Exception) {
+    null
+}
+
+private fun loadApps(context: Context, prefs: Prefs): List<Game> {
+    val pm = context.packageManager
+    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val usage = lastUsedByPackage(context)
+    val seen = mutableSetOf<String>()
+    val games = mutableListOf<Game>()
+    for (resolve in pm.queryIntentActivities(intent, 0)) {
+        val appInfo = resolve.activityInfo.applicationInfo
+        val pkg = appInfo.packageName
+        if (pkg == context.packageName || !seen.add(pkg)) continue
+        val installedAt = try {
+            pm.getPackageInfo(pkg, 0).firstInstallTime
+        } catch (e: Exception) {
+            0L
+        }
+        games += Game(
+            pkg = pkg,
+            name = resolve.loadLabel(pm).toString(),
+            icon = iconBitmap(context, appInfo),
+            lastPlayed = maxOf(usage[pkg] ?: 0L, prefs.openedAt(pkg)),
+            installedAt = installedAt,
+            isGameCategory = appInfo.category == ApplicationInfo.CATEGORY_GAME
+        )
+    }
+    return games
+}
+
+private fun formatLastPlayed(time: Long): String {
+    if (time <= 0L) return "Ainda não jogado"
+    val now = Calendar.getInstance()
+    val then = Calendar.getInstance().apply { timeInMillis = time }
+    fun dayStart(c: Calendar) = Calendar.getInstance().apply {
+        set(c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    val days = ((dayStart(now) - dayStart(then)) / 86_400_000L).toInt()
+    val hour = SimpleDateFormat("HH:mm", Locale("pt", "BR")).format(time)
+    return when {
+        days <= 0 -> "Hoje, $hour"
+        days == 1 -> "Ontem, $hour"
+        days < 7 -> "Há $days dias"
+        days < 14 -> "Há 1 semana"
+        days < 30 -> "Há ${days / 7} semanas"
+        days < 60 -> "Há 1 mês"
+        days < 365 -> "Há ${days / 30} meses"
+        else -> SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(time)
+    }
+}
+
+// ---------------------------------------------------------------- tema
+
+private data class Palette(
+    val bg: Color, val text: Color, val muted: Color, val faint: Color,
+    val menuBg: Color, val menuLine: Color, val press: Color, val pillBg: Color
+)
+
+private val DarkPalette = Palette(
+    bg = Color(0xFF0B0B0E), text = Color(0xFFF5F5F7), muted = Color(0xFF9B9BA4),
+    faint = Color(0xFF6E6E78), menuBg = Color(0xFF1E1E24),
+    menuLine = Color.White.copy(alpha = 0.10f), press = Color.White.copy(alpha = 0.08f),
+    pillBg = Color(0xFF202026)
+)
+
+private val LightPalette = Palette(
+    bg = Color(0xFFF5F5F7), text = Color(0xFF141419), muted = Color(0xFF62626C),
+    faint = Color(0xFF8A8A94), menuBg = Color.White,
+    menuLine = Color(0xFF141419).copy(alpha = 0.08f),
+    press = Color(0xFF141419).copy(alpha = 0.06f), pillBg = Color.White
+)
+
+private val Blue = Color(0xFF3B82F6)
+
+// ---------------------------------------------------------------- tela
+
+@Composable
+private fun HubApp(refresh: Int) {
+    val context = LocalContext.current
+    val prefs = remember { Prefs(context) }
+    var dark by remember { mutableStateOf(prefs.darkTheme) }
+    var sort by remember { mutableStateOf(prefs.sort) }
+    val palette = if (dark) DarkPalette else LightPalette
+
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.context as ComponentActivity).window
+        window.statusBarColor = android.graphics.Color.parseColor(if (dark) "#0b0b0e" else "#f5f5f7")
+        window.navigationBarColor = window.statusBarColor
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+
+    val apps by produceState<List<Game>?>(null, refresh) {
+        value = withContext(Dispatchers.IO) { loadApps(context, prefs) }
+    }
+    val usageGranted = remember(refresh) { hasUsageAccess(context) }
+
+    var pinned by remember { mutableStateOf(prefs.pinned) }
+    var hidden by remember { mutableStateOf(prefs.hidden) }
+    var added by remember { mutableStateOf(prefs.added) }
+
+    var menuOpen by remember { mutableStateOf(false) }
+    var sheetGame by remember { mutableStateOf<Game?>(null) }
+    var addOpen by remember { mutableStateOf(false) }
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pill by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(pill) {
+        if (pill != null) {
+            delay(1800)
+            pill = null
+        }
+    }
+
+    val all = apps ?: emptyList()
+    val shown = all
+        .filter { (it.isGameCategory || it.pkg in added) && it.pkg !in hidden }
+        .sortedWith(
+            compareByDescending<Game> { it.pkg in pinned }.thenComparator { a, b ->
+                when (sort) {
+                    SortMode.ALPHA -> a.name.lowercase().compareTo(b.name.lowercase())
+                    SortMode.PLAYED -> b.lastPlayed.compareTo(a.lastPlayed)
+                    SortMode.INSTALLED -> b.installedAt.compareTo(a.installedAt)
+                }
+            }
+        )
+    val shownPkgs = shown.map { it.pkg }.toSet()
+    val candidates = all
+        .filter { it.pkg !in shownPkgs }
+        .sortedBy { it.name.lowercase() }
+
+    fun launch(game: Game) {
+        val intent = context.packageManager.getLaunchIntentForPackage(game.pkg)
+        if (intent == null) {
+            pill = "Não deu para abrir ${game.name}"
+            return
+        }
+        prefs.recordOpened(game.pkg)
+        pill = "Abrindo ${game.name}"
+        context.startActivity(intent)
+    }
+
+    MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+        Surface(modifier = Modifier.fillMaxSize(), color = palette.bg) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .padding(horizontal = 18.dp)
+                ) {
+                    Spacer(Modifier.height(30.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("e", color = palette.text, fontSize = 34.sp, fontWeight = FontWeight(650))
+                            Text(".", color = Blue, fontSize = 34.sp, fontWeight = FontWeight(650))
+                            Text(" hub", color = palette.text, fontSize = 34.sp, fontWeight = FontWeight(650))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .clickable { menuOpen = !menuOpen },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Filled.MoreVert, contentDescription = "Mais opções",
+                                tint = palette.text, modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+
+                    if (!usageGranted) {
+                        Spacer(Modifier.height(22.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(palette.menuBg)
+                                .border(1.dp, palette.menuLine, RoundedCornerShape(18.dp))
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Permita o acesso ao uso para ver a última vez que cada jogo foi jogado.",
+                                color = palette.muted, fontSize = 13.5.sp, lineHeight = 18.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Blue)
+                                    .clickable {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                                        )
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 9.dp)
+                            ) {
+                                Text("Permitir", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight(650))
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(40.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Meus jogos", color = palette.text, fontSize = 18.sp, fontWeight = FontWeight(600))
+                        Text("${shown.size}", color = palette.faint, fontSize = 14.sp)
+                    }
+                    Spacer(Modifier.height(22.dp))
+
+                    if (apps == null) {
+                        Box(Modifier.fillMaxWidth().padding(top = 60.dp), Alignment.Center) {
+                            Text("Procurando jogos…", color = palette.muted, fontSize = 15.sp)
+                        }
+                    } else if (shown.isEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(top = 60.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text("Nenhum jogo por aqui ainda.", color = palette.text, fontSize = 16.sp, fontWeight = FontWeight(550))
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Adicione jogos pelo menu de três pontinhos.",
+                                color = palette.muted, fontSize = 14.sp, textAlign = TextAlign.Center
+                            )
+                        }
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            horizontalArrangement = Arrangement.spacedBy(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(32.dp),
+                            contentPadding = PaddingValues(bottom = 28.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            items(shown, key = { it.pkg }) { game ->
+                                GameCell(
+                                    game = game,
+                                    palette = palette,
+                                    pinned = game.pkg in pinned,
+                                    selected = game.pkg in selected,
+                                    modifier = Modifier.animateItem(),
+                                    onClick = {
+                                        if (selecting) {
+                                            selected = if (game.pkg in selected) {
+                                                selected - game.pkg
+                                            } else {
+                                                selected + game.pkg
+                                            }
+                                        } else {
+                                            launch(game)
+                                        }
+                                    },
+                                    onLongClick = { if (!selecting) sheetGame = game }
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = 18.dp),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text("emery", color = palette.faint, fontSize = 13.sp, fontWeight = FontWeight(550))
+                        Text(".", color = Blue, fontSize = 13.sp, fontWeight = FontWeight(550))
+                    }
+                }
+
+                // Fecha o menu tocando fora.
+                if (menuOpen) {
+                    Box(
+                        Modifier.fillMaxSize().clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { menuOpen = false }
+                    )
+                }
+
+                // Menu de três pontinhos.
+                AnimatedVisibility(
+                    visible = menuOpen,
+                    enter = fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.96f),
+                    exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.96f),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(top = 84.dp, end = 18.dp)
+                ) {
+                    HubMenu(
+                        palette = palette,
+                        sort = sort,
+                        dark = dark,
+                        onAdd = {
+                            menuOpen = false
+                            addOpen = true
+                        },
+                        onSort = {
+                            sort = it
+                            prefs.sort = it
+                            menuOpen = false
+                            pill = when (it) {
+                                SortMode.ALPHA -> "Ordenado por ordem alfabética"
+                                SortMode.PLAYED -> "Ordenado por jogados recentemente"
+                                SortMode.INSTALLED -> "Ordenado por instalados recentemente"
+                            }
+                        },
+                        onTheme = {
+                            dark = it
+                            prefs.darkTheme = it
+                            menuOpen = false
+                            pill = if (it) "Tema escuro" else "Tema claro"
+                        }
+                    )
+                }
+
+                // Janela ao pressionar e segurar.
+                AnimatedVisibility(
+                    visible = sheetGame != null,
+                    enter = fadeIn(tween(220)),
+                    exit = fadeOut(tween(180))
+                ) {
+                    Box(
+                        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { sheetGame = null }
+                    )
+                }
+                var lastSheet by remember { mutableStateOf<Game?>(null) }
+                if (sheetGame != null) lastSheet = sheetGame
+                val sheet = lastSheet
+                AnimatedVisibility(
+                    visible = sheetGame != null,
+                    enter = fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.96f),
+                    exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.96f),
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 18.dp)
+                ) {
+                    if (sheet != null) {
+                        GameSheet(
+                            game = sheet,
+                            palette = palette,
+                            pinned = sheet.pkg in pinned,
+                            onPin = {
+                                pinned = if (sheet.pkg in pinned) pinned - sheet.pkg else pinned + sheet.pkg
+                                prefs.savePinned(pinned)
+                                pill = if (sheet.pkg in pinned) {
+                                    "${sheet.name} fixado no topo"
+                                } else {
+                                    "${sheet.name} desafixado"
+                                }
+                                sheetGame = null
+                            },
+                            onInfo = {
+                                sheetGame = null
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:${sheet.pkg}")
+                                    )
+                                )
+                            },
+                            onRemove = {
+                                hidden = hidden + sheet.pkg
+                                added = added - sheet.pkg
+                                pinned = pinned - sheet.pkg
+                                prefs.saveHidden(hidden)
+                                prefs.saveAdded(added)
+                                prefs.savePinned(pinned)
+                                pill = "${sheet.name} removido do e. hub"
+                                sheetGame = null
+                            },
+                            onSelect = {
+                                selecting = true
+                                selected = setOf(sheet.pkg)
+                                sheetGame = null
+                            },
+                            onUninstall = {
+                                sheetGame = null
+                                context.startActivity(
+                                    Intent(Intent.ACTION_DELETE, Uri.parse("package:${sheet.pkg}"))
+                                )
+                            }
+                        )
+                    }
+                }
+
+                // Barra do modo selecionar.
+                AnimatedVisibility(
+                    visible = selecting,
+                    enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { it / 2 },
+                    exit = fadeOut(tween(200)) + slideOutVertically(tween(200)) { it / 2 },
+                    modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                        .padding(bottom = 22.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .shadow(16.dp, RoundedCornerShape(999.dp))
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(palette.pillBg)
+                            .border(1.dp, palette.menuLine, RoundedCornerShape(999.dp))
+                            .padding(start = 20.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (selected.size == 1) "1 jogo selecionado" else "${selected.size} jogos selecionados",
+                            color = palette.text, fontSize = 14.5.sp, fontWeight = FontWeight(600)
+                        )
+                        Spacer(Modifier.width(18.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Blue)
+                                .clickable {
+                                    selecting = false
+                                    selected = emptySet()
+                                }
+                                .padding(horizontal = 18.dp, vertical = 9.dp)
+                        ) {
+                            Text("Concluir", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight(650))
+                        }
+                    }
+                }
+
+                // Adicionar jogos.
+                AnimatedVisibility(
+                    visible = addOpen,
+                    enter = fadeIn(tween(220)) + slideInVertically(tween(280)) { it / 6 },
+                    exit = fadeOut(tween(180)) + slideOutVertically(tween(220)) { it / 6 }
+                ) {
+                    AddGamesScreen(
+                        palette = palette,
+                        candidates = candidates,
+                        onClose = { addOpen = false },
+                        onAdd = { game ->
+                            added = added + game.pkg
+                            hidden = hidden - game.pkg
+                            prefs.saveAdded(added)
+                            prefs.saveHidden(hidden)
+                            pill = "${game.name} adicionado"
+                        }
+                    )
+                }
+
+                // Pílula de aviso.
+                var lastPill by remember { mutableStateOf("") }
+                if (pill != null) lastPill = pill!!
+                AnimatedVisibility(
+                    visible = pill != null && !selecting,
+                    enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { it / 2 },
+                    exit = fadeOut(tween(200)) + slideOutVertically(tween(200)) { it / 2 },
+                    modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                        .padding(bottom = 26.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .shadow(12.dp, RoundedCornerShape(999.dp))
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(palette.pillBg)
+                            .border(1.dp, palette.menuLine, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 18.dp, vertical = 11.dp)
+                    ) {
+                        Text(lastPill, color = palette.text, fontSize = 14.sp, fontWeight = FontWeight(550))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GameCell(
+    game: Game,
+    palette: Palette,
+    pinned: Boolean,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.93f else 1f, tween(180), label = "press")
+    Column(
+        modifier = modifier.combinedClickable(
+            interactionSource = interaction,
+            indication = null,
+            onClick = onClick,
+            onLongClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongClick()
+            }
+        ),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(modifier = Modifier.fillMaxWidth().aspectRatio(1f)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { scaleX = scale; scaleY = scale }
+                    .shadow(10.dp, RoundedCornerShape(22.dp))
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(palette.menuBg)
+                    .then(
+                        if (selected) {
+                            Modifier.border(3.dp, Blue, RoundedCornerShape(22.dp))
+                        } else {
+                            Modifier.border(1.dp, palette.menuLine, RoundedCornerShape(22.dp))
+                        }
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (game.icon != null) {
+                    Image(game.icon, contentDescription = game.name, modifier = Modifier.fillMaxSize())
+                } else {
+                    Text(
+                        game.name.take(1).uppercase(), color = palette.muted,
+                        fontSize = 34.sp, fontWeight = FontWeight(650)
+                    )
+                }
+            }
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 2.dp, y = (-4).dp)
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(Blue),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Filled.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (pinned) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(Blue))
+                Spacer(Modifier.width(6.dp))
+            }
+            Text(
+                game.name, color = palette.text, fontSize = 15.sp, fontWeight = FontWeight(550),
+                maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center
+            )
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            formatLastPlayed(game.lastPlayed), color = palette.muted, fontSize = 12.5.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun HubMenu(
+    palette: Palette,
+    sort: SortMode,
+    dark: Boolean,
+    onAdd: () -> Unit,
+    onSort: (SortMode) -> Unit,
+    onTheme: (Boolean) -> Unit
+) {
+    var sortOpen by remember { mutableStateOf(false) }
+    var themeOpen by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier
+            .width(272.dp)
+            .shadow(20.dp, RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(20.dp))
+            .background(palette.menuBg)
+            .border(1.dp, palette.menuLine, RoundedCornerShape(20.dp))
+            .padding(8.dp)
+    ) {
+        MenuItem("Adicionar jogos", palette) { onAdd() }
+        MenuItem("Ordenar", palette, chevron = true, expanded = sortOpen) { sortOpen = !sortOpen }
+        AnimatedVisibility(
+            visible = sortOpen,
+            enter = expandVertically(tween(240)) + fadeIn(tween(240)),
+            exit = shrinkVertically(tween(200)) + fadeOut(tween(200))
+        ) {
+            Column {
+                SubMenuItem("Alfabética", palette, sort == SortMode.ALPHA) { onSort(SortMode.ALPHA) }
+                SubMenuItem("Jogados recentemente", palette, sort == SortMode.PLAYED) { onSort(SortMode.PLAYED) }
+                SubMenuItem("Instalados recentemente", palette, sort == SortMode.INSTALLED) { onSort(SortMode.INSTALLED) }
+            }
+        }
+        MenuItem("Tema", palette, chevron = true, expanded = themeOpen) { themeOpen = !themeOpen }
+        AnimatedVisibility(
+            visible = themeOpen,
+            enter = expandVertically(tween(240)) + fadeIn(tween(240)),
+            exit = shrinkVertically(tween(200)) + fadeOut(tween(200))
+        ) {
+            Column {
+                SubMenuItem("Claro", palette, !dark) { onTheme(false) }
+                SubMenuItem("Escuro", palette, dark) { onTheme(true) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MenuItem(
+    label: String,
+    palette: Palette,
+    chevron: Boolean = false,
+    expanded: Boolean = false,
+    onClick: () -> Unit
+) {
+    val rotation by animateFloatAsState(if (expanded) 90f else 0f, tween(200), label = "chevron")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(13.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, color = palette.text, fontSize = 16.sp, fontWeight = FontWeight(550))
+        if (chevron) {
+            Text(
+                "›", color = palette.muted, fontSize = 22.sp,
+                modifier = Modifier.graphicsLayer { rotationZ = rotation }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SubMenuItem(label: String, palette: Palette, checked: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(13.dp))
+            .clickable { onClick() }
+            .padding(start = 28.dp, end = 14.dp, top = 13.dp, bottom = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            label,
+            color = if (checked) palette.text else palette.muted,
+            fontSize = 15.sp,
+            fontWeight = if (checked) FontWeight(600) else FontWeight(500)
+        )
+        if (checked) {
+            Icon(Icons.Filled.Check, contentDescription = null, tint = Blue, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun GameSheet(
+    game: Game,
+    palette: Palette,
+    pinned: Boolean,
+    onPin: () -> Unit,
+    onInfo: () -> Unit,
+    onRemove: () -> Unit,
+    onSelect: () -> Unit,
+    onUninstall: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .width(348.dp)
+            .shadow(28.dp, RoundedCornerShape(28.dp))
+            .clip(RoundedCornerShape(28.dp))
+            .background(palette.menuBg)
+            .border(1.dp, palette.menuLine, RoundedCornerShape(28.dp))
+            .padding(start = 10.dp, end = 10.dp, top = 22.dp, bottom = 10.dp)
+    ) {
+        Text(
+            game.name, color = palette.text, fontSize = 20.sp, fontWeight = FontWeight(650),
+            textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp)
+        )
+        Spacer(Modifier.height(14.dp))
+        SheetItem(
+            if (pinned) "Desafixar do topo" else "Fixar no topo",
+            Icons.Filled.PushPin, palette, onPin
+        )
+        SheetItem("Informações", Icons.Filled.Info, palette, onInfo)
+        SheetItem("Remover do e. hub", Icons.Filled.Delete, palette, onRemove)
+        Spacer(Modifier.height(8.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(palette.menuLine))
+        Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            SheetFoot("Selecionar", Icons.Filled.CheckCircle, palette, Modifier.weight(1f), onSelect)
+            SheetFoot("Desinstalar", Icons.Filled.RemoveCircleOutline, palette, Modifier.weight(1f), onUninstall)
+        }
+    }
+}
+
+@Composable
+private fun SheetItem(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    palette: Palette,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 18.dp, vertical = 15.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = palette.text, modifier = Modifier.size(24.dp))
+        Spacer(Modifier.width(18.dp))
+        Text(label, color = palette.text, fontSize = 16.5.sp, fontWeight = FontWeight(500))
+    }
+}
+
+@Composable
+private fun SheetFoot(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    palette: Palette,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onClick() }
+            .padding(vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = null, tint = palette.text, modifier = Modifier.size(24.dp))
+        Spacer(Modifier.height(5.dp))
+        Text(label, color = palette.text, fontSize = 13.5.sp, fontWeight = FontWeight(550))
+    }
+}
+
+@Composable
+private fun AddGamesScreen(
+    palette: Palette,
+    candidates: List<Game>,
+    onClose: () -> Unit,
+    onAdd: (Game) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = candidates.filter {
+        query.isBlank() || it.name.lowercase().contains(query.trim().lowercase())
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.bg)
+            .statusBarsPadding()
+            .padding(horizontal = 18.dp)
+    ) {
+        Spacer(Modifier.height(30.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Adicionar jogos", color = palette.text, fontSize = 26.sp, fontWeight = FontWeight(650))
+            Box(
+                modifier = Modifier.size(44.dp).clip(CircleShape).clickable { onClose() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Filled.Close, contentDescription = "Fechar", tint = palette.text, modifier = Modifier.size(22.dp))
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.menuBg)
+                .border(1.dp, palette.menuLine, RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Filled.Search, contentDescription = null, tint = palette.faint, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(10.dp))
+            Box(modifier = Modifier.weight(1f)) {
+                if (query.isEmpty()) {
+                    Text("Buscar aplicativo", color = palette.faint, fontSize = 15.sp)
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    textStyle = TextStyle(color = palette.text, fontSize = 15.sp),
+                    cursorBrush = SolidColor(Blue),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        if (filtered.isEmpty()) {
+            Box(Modifier.fillMaxWidth().padding(top = 50.dp), Alignment.Center) {
+                Text(
+                    if (candidates.isEmpty()) "Todos os jogos já estão no e. hub." else "Nada com esse nome.",
+                    color = palette.muted, fontSize = 15.sp, textAlign = TextAlign.Center
+                )
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(bottom = 28.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(filtered, key = { it.pkg }) { game ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onAdd(game) }
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(palette.menuBg),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (game.icon != null) {
+                                Image(game.icon, contentDescription = game.name, modifier = Modifier.fillMaxSize())
+                            } else {
+                                Text(
+                                    game.name.take(1).uppercase(), color = palette.muted,
+                                    fontSize = 20.sp, fontWeight = FontWeight(650)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                game.name, color = palette.text, fontSize = 16.sp,
+                                fontWeight = FontWeight(550), maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                if (game.isGameCategory) "Jogo" else "Aplicativo",
+                                color = palette.muted, fontSize = 13.sp
+                            )
+                        }
+                        Icon(Icons.Filled.Add, contentDescription = "Adicionar ${game.name}", tint = Blue, modifier = Modifier.size(24.dp))
+                    }
+                }
+            }
+        }
+    }
+}
