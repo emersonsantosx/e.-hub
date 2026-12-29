@@ -34,6 +34,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +54,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -90,6 +92,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -141,12 +144,15 @@ private data class Game(
 
 private enum class SortMode { ALPHA, PLAYED, INSTALLED }
 
+private enum class ThemeMode { LIGHT, DARK, SYSTEM }
+
 private class Prefs(context: Context) {
     private val sp: SharedPreferences = context.getSharedPreferences("ehub", Context.MODE_PRIVATE)
 
-    var darkTheme: Boolean
-        get() = sp.getBoolean("dark", true)
-        set(v) = sp.edit().putBoolean("dark", v).apply()
+    var theme: ThemeMode
+        get() = runCatching { ThemeMode.valueOf(sp.getString("theme", "LIGHT")!!) }
+            .getOrDefault(ThemeMode.LIGHT)
+        set(v) = sp.edit().putString("theme", v.name).apply()
 
     var sort: SortMode
         get() = runCatching { SortMode.valueOf(sp.getString("sort", "PLAYED")!!) }
@@ -203,7 +209,8 @@ private fun lastUsedByPackage(context: Context): Map<String, Long> {
 
 private fun iconBitmap(context: Context, appInfo: ApplicationInfo): ImageBitmap? = try {
     val drawable = appInfo.loadIcon(context.packageManager)
-    val size = 192
+    // Celula da grade passa de 290 px fisicos no S21 FE; 384 mantem nitidez.
+    val size = 384
     val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
     drawable.setBounds(0, 0, size, size)
@@ -291,7 +298,12 @@ private val Blue = Color(0xFF3B82F6)
 private fun HubApp(refresh: Int) {
     val context = LocalContext.current
     val prefs = remember { Prefs(context) }
-    var dark by remember { mutableStateOf(prefs.darkTheme) }
+    var theme by remember { mutableStateOf(prefs.theme) }
+    val dark = when (theme) {
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
     var sort by remember { mutableStateOf(prefs.sort) }
     val palette = if (dark) DarkPalette else LightPalette
 
@@ -453,7 +465,7 @@ private fun HubApp(refresh: Int) {
                         }
                     }
 
-                    Spacer(Modifier.height(40.dp))
+                    Spacer(Modifier.height(24.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.Bottom,
@@ -509,15 +521,17 @@ private fun HubApp(refresh: Int) {
                                     onLongClick = { if (!selecting) sheetGame = game }
                                 )
                             }
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().navigationBarsPadding()
+                                        .padding(top = 6.dp, bottom = 4.dp),
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Text("emery", color = palette.faint, fontSize = 13.sp, fontWeight = FontWeight(550))
+                                    Text(".", color = Blue, fontSize = 13.sp, fontWeight = FontWeight(550))
+                                }
+                            }
                         }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = 18.dp),
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Text("emery", color = palette.faint, fontSize = 13.sp, fontWeight = FontWeight(550))
-                        Text(".", color = Blue, fontSize = 13.sp, fontWeight = FontWeight(550))
                     }
                 }
 
@@ -544,7 +558,7 @@ private fun HubApp(refresh: Int) {
                     HubMenu(
                         palette = palette,
                         sort = sort,
-                        dark = dark,
+                        theme = theme,
                         onAdd = {
                             menuOpen = false
                             addOpen = true
@@ -560,10 +574,14 @@ private fun HubApp(refresh: Int) {
                             })
                         },
                         onTheme = {
-                            dark = it
-                            prefs.darkTheme = it
+                            theme = it
+                            prefs.theme = it
                             menuOpen = false
-                            showPill(if (it) "Tema escuro" else "Tema claro")
+                            showPill(when (it) {
+                                ThemeMode.LIGHT -> "Tema claro"
+                                ThemeMode.DARK -> "Tema escuro"
+                                ThemeMode.SYSTEM -> "Tema do sistema"
+                            })
                         }
                     )
                 }
@@ -764,20 +782,22 @@ private fun GameCell(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { scaleX = scale; scaleY = scale }
-                    .shadow(10.dp, RoundedCornerShape(22.dp))
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(palette.menuBg)
                     .then(
                         if (selected) {
                             Modifier.border(3.dp, Blue, RoundedCornerShape(22.dp))
                         } else {
-                            Modifier.border(1.dp, palette.menuLine, RoundedCornerShape(22.dp))
+                            Modifier
                         }
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 if (game.icon != null) {
-                    Image(game.icon, contentDescription = game.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    Image(
+                        game.icon, contentDescription = game.name,
+                        contentScale = ContentScale.Crop,
+                        filterQuality = FilterQuality.High,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 } else {
                     Text(
                         game.name.take(1).uppercase(), color = palette.muted,
@@ -822,10 +842,10 @@ private fun GameCell(
 private fun HubMenu(
     palette: Palette,
     sort: SortMode,
-    dark: Boolean,
+    theme: ThemeMode,
     onAdd: () -> Unit,
     onSort: (SortMode) -> Unit,
-    onTheme: (Boolean) -> Unit
+    onTheme: (ThemeMode) -> Unit
 ) {
     var sortOpen by remember { mutableStateOf(false) }
     var themeOpen by remember { mutableStateOf(false) }
@@ -858,8 +878,9 @@ private fun HubMenu(
             exit = shrinkVertically(tween(200)) + fadeOut(tween(200))
         ) {
             Column {
-                SubMenuItem("Claro", palette, !dark) { onTheme(false) }
-                SubMenuItem("Escuro", palette, dark) { onTheme(true) }
+                SubMenuItem("Claro", palette, theme == ThemeMode.LIGHT) { onTheme(ThemeMode.LIGHT) }
+                SubMenuItem("Escuro", palette, theme == ThemeMode.DARK) { onTheme(ThemeMode.DARK) }
+                SubMenuItem("Sistema", palette, theme == ThemeMode.SYSTEM) { onTheme(ThemeMode.SYSTEM) }
             }
         }
     }
@@ -1083,14 +1104,16 @@ private fun AddGamesScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
-                            modifier = Modifier
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(palette.menuBg),
+                            modifier = Modifier.size(52.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             if (game.icon != null) {
-                                Image(game.icon, contentDescription = game.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                Image(
+                                    game.icon, contentDescription = game.name,
+                                    contentScale = ContentScale.Crop,
+                                    filterQuality = FilterQuality.High,
+                                    modifier = Modifier.fillMaxSize()
+                                )
                             } else {
                                 Text(
                                     game.name.take(1).uppercase(), color = palette.muted,
