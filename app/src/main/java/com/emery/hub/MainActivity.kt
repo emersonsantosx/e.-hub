@@ -636,6 +636,14 @@ private fun HubApp(refresh: Int) {
     var menuOpen by remember { mutableStateOf(false) }
     var sheetGame by remember { mutableStateOf<Game?>(null) }
     var sheetAnchor by remember { mutableStateOf<Rect?>(null) }
+    // Verdadeiro enquanto o dedo que abriu a janela continua segurando o
+    // icone: nesse tempo o fundo nao recebe toque, para nao roubar o gesto
+    // nem fechar a janela no soltar. Soltou sem arrastar, o fundo volta a
+    // fechar tocando fora.
+    var sheetHolding by remember { mutableStateOf(false) }
+    LaunchedEffect(sheetGame) {
+        if (sheetGame == null) sheetHolding = false
+    }
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
     var sheetSize by remember { mutableStateOf(IntSize.Zero) }
     var addOpen by remember { mutableStateOf(false) }
@@ -971,9 +979,13 @@ private fun HubApp(refresh: Int) {
                                         }
                                     },
                                     onLongClick = { anchor ->
+                                        // Como no Gaming Hub: segurar abre a
+                                        // janela na hora, sobre o aplicativo,
+                                        // com o dedo ainda no icone.
                                         if (!selecting) {
                                             sheetAnchor = anchor
                                             sheetGame = game
+                                            sheetHolding = true
                                         }
                                     },
                                     onDragStart = {
@@ -981,10 +993,22 @@ private fun HubApp(refresh: Int) {
                                         dragOffset.value = Offset.Zero
                                     },
                                     onDrag = { delta ->
+                                        // So depois que arrasta e que a
+                                        // janela some e o arrasto organiza.
+                                        if (sheetGame?.pkg == game.pkg) {
+                                            sheetGame = null
+                                            sheetHolding = false
+                                        }
                                         dragOffset.value += delta
                                         updateDragTarget()
                                     },
-                                    onDragEnd = { moved ->
+                                    onDragEnd = { moved, canceled ->
+                                        sheetHolding = false
+                                        if (canceled && !moved &&
+                                            sheetGame?.pkg == game.pkg
+                                        ) {
+                                            sheetGame = null
+                                        }
                                         // A ordem nova so e guardada ao soltar.
                                         prefs.saveManualOrder(manualOrder)
                                         if (!moved || dragOffset.value == Offset.Zero) {
@@ -1117,10 +1141,21 @@ private fun HubApp(refresh: Int) {
                 ) {
                     Box(
                         Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.28f))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { sheetGame = null }
+                            .then(
+                                // Enquanto o dedo segura o icone, o fundo
+                                // nao entra no gesto: a janela fica aberta
+                                // e o arrasto continua com a celula.
+                                if (sheetHolding) {
+                                    Modifier
+                                } else {
+                                    Modifier.clickable(
+                                        interactionSource = remember {
+                                            MutableInteractionSource()
+                                        },
+                                        indication = null
+                                    ) { sheetGame = null }
+                                }
+                            )
                     )
                 }
                 var lastSheet by remember { mutableStateOf<Game?>(null) }
@@ -1416,7 +1451,7 @@ private fun GameCell(
     onLongClick: (Rect?) -> Unit,
     onDragStart: () -> Unit,
     onDrag: (Offset) -> Boolean,
-    onDragEnd: (Boolean) -> Unit
+    onDragEnd: (moved: Boolean, canceled: Boolean) -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
@@ -1438,14 +1473,15 @@ private fun GameCell(
     val currentDragging by rememberUpdatedState(dragging)
     val currentSelecting by rememberUpdatedState(selecting)
     DisposableEffect(game.pkg) {
-        onDispose { if (currentDragging) currentOnDragEnd(true) }
+        onDispose { if (currentDragging) currentOnDragEnd(true, true) }
     }
     Column(
         modifier = modifier
             .onGloballyPositioned { cellCoords = it }
             .pointerInput(game.pkg) {
             // Um gesto so para tocar, segurar e arrastar: toque curto abre,
-            // segurar e soltar abre a janela, segurar e arrastar organiza.
+            // segurar abre a janela na hora e soltar sem arrastar mantem
+            // ela aberta, segurar e arrastar fecha a janela e organiza.
             // Antes de segurar, nada e consumido e a grade rola normal.
             awaitPointerEventScope {
                 while (true) {
@@ -1513,10 +1549,24 @@ private fun GameCell(
                         pressed = false
                         continue
                     }
-                    // Segurou: daqui em diante o toque e do arrasto, a grade
-                    // nao rola por baixo do dedo.
+                    // Segurou: a janela abre na hora, sobre o aplicativo,
+                    // como no Gaming Hub, com o dedo ainda no icone. Daqui
+                    // em diante o toque e desta celula, a grade nao rola
+                    // por baixo do dedo. So depois que arrasta e que a
+                    // janela some e o arrasto organiza; soltar sem arrastar
+                    // mantem a janela aberta para escolher.
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    currentOnDragStart()
+                    currentOnLongClick(
+                        iconCoords?.let { coords ->
+                            Rect(
+                                coords.positionInRoot(),
+                                Size(
+                                    coords.size.width.toFloat(),
+                                    coords.size.height.toFloat()
+                                )
+                            )
+                        }
+                    )
                     var total = Offset.Zero
                     var moved = false
                     var canceled = false
@@ -1539,6 +1589,9 @@ private fun GameCell(
                         val dragDelta = if (!moved) {
                             if (total.getDistance() > viewConfiguration.touchSlop) {
                                 moved = true
+                                // O arrasto comeca aqui: levanta o icone e
+                                // a janela some no primeiro onDrag.
+                                currentOnDragStart()
                                 total
                             } else {
                                 Offset.Zero
@@ -1553,20 +1606,7 @@ private fun GameCell(
                         }
                     }
                     pressed = false
-                    currentOnDragEnd(moved)
-                    if (!moved && !canceled) {
-                        currentOnLongClick(
-                            iconCoords?.let { coords ->
-                                Rect(
-                                    coords.positionInRoot(),
-                                    Size(
-                                        coords.size.width.toFloat(),
-                                        coords.size.height.toFloat()
-                                    )
-                                )
-                            }
-                        )
-                    }
+                    currentOnDragEnd(moved, canceled)
                 }
             }
             },
