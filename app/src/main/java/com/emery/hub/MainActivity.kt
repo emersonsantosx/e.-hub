@@ -696,21 +696,86 @@ private data class Immersion(
     val tappedCenter: Offset,
     val cells: List<ImmersionCell>,
     val chrome: List<Flight>,
-    val brand: Flight
+    val brand: Flight,
+    // Fim real da volta: o maior atraso mais duracao entre icones,
+    // cabecalho, marca, veu e zoom. Na previa a volta espera o voo mais
+    // longo terminar; aqui a animacao era cortada nos 430 ms nominais
+    // com icones ainda fora do lugar, e o desvanecer de 140 ms por cima
+    // escondia o resto desenhando as duas grades ao mesmo tempo. Era a
+    // caida travada e nada natural que o Emerson sentiu.
+    val returnTotal: Float
 )
 
+// Curvas da previa com velocidade continua. A interpolacao reta entre
+// os pontos moldados mudava a velocidade de repente em cada ponto, e a
+// caida dos icones parecia travada, aos trancos. A cubica monotona
+// passa pelos mesmos pontos, sem passar do valor vizinho, e a
+// velocidade varia sem salto. Tangentes calculadas uma vez so.
+private class SmoothCurve(
+    private val offsets: FloatArray, private val values: FloatArray
+) {
+    private val tangents = FloatArray(values.size)
+
+    init {
+        val n = values.size
+        val slopes = FloatArray(n - 1) { i ->
+            (values[i + 1] - values[i]) / (offsets[i + 1] - offsets[i])
+        }
+        tangents[0] = slopes[0]
+        tangents[n - 1] = slopes[n - 2]
+        for (i in 1 until n - 1) {
+            tangents[i] = if (slopes[i - 1] * slopes[i] <= 0f) {
+                0f
+            } else {
+                val h0 = offsets[i] - offsets[i - 1]
+                val h1 = offsets[i + 1] - offsets[i]
+                val w1 = 2f * h1 + h0
+                val w2 = h1 + 2f * h0
+                (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i])
+            }
+        }
+    }
+
+    fun at(t: Float): Float {
+        val clamped = t.coerceIn(0f, 1f)
+        for (i in 1 until offsets.size) {
+            if (clamped <= offsets[i]) {
+                val h = offsets[i] - offsets[i - 1]
+                val f = if (h <= 0f) 0f else (clamped - offsets[i - 1]) / h
+                val f2 = f * f
+                val f3 = f2 * f
+                return (2f * f3 - 3f * f2 + 1f) * values[i - 1] +
+                    (f3 - 2f * f2 + f) * h * tangents[i - 1] +
+                    (-2f * f3 + 3f * f2) * values[i] +
+                    (f3 - f2) * h * tangents[i]
+            }
+        }
+        return values.last()
+    }
+}
+
 private val OUT_OFF = floatArrayOf(0f, .18f, .38f, .58f, .78f, 1f)
-private val OUT_TRAVEL = floatArrayOf(0f, .035f, .13f, .32f, .62f, 1f)
-private val OUT_SCALE = floatArrayOf(0f, .02f, .09f, .26f, .58f, 1f)
-private val OUT_OP = floatArrayOf(1f, 1f, .98f, .93f, .6f, 0f)
+private val OUT_TRAVEL = SmoothCurve(OUT_OFF, floatArrayOf(0f, .035f, .13f, .32f, .62f, 1f))
+private val OUT_SCALE = SmoothCurve(OUT_OFF, floatArrayOf(0f, .02f, .09f, .26f, .58f, 1f))
+private val OUT_OP = SmoothCurve(OUT_OFF, floatArrayOf(1f, 1f, .98f, .93f, .6f, 0f))
 private val BACK_OFF = floatArrayOf(0f, .2f, .42f, .64f, .82f, .93f, 1f)
-private val BACK_TRAVEL = floatArrayOf(1f, .66f, .38f, .17f, .045f, -.012f, 0f)
-private val BACK_SCALE = floatArrayOf(1f, .7f, .42f, .18f, .04f, -.008f, 0f)
-private val BACK_OP = floatArrayOf(0f, .3f, .68f, .93f, 1f, 1f, 1f)
+private val BACK_TRAVEL = SmoothCurve(BACK_OFF, floatArrayOf(1f, .66f, .38f, .17f, .045f, -.012f, 0f))
+private val BACK_SCALE = SmoothCurve(BACK_OFF, floatArrayOf(1f, .7f, .42f, .18f, .04f, -.008f, 0f))
+private val BACK_OP = SmoothCurve(BACK_OFF, floatArrayOf(0f, .3f, .68f, .93f, 1f, 1f, 1f))
 private val TAP_OFF = floatArrayOf(0f, .22f, .45f, .68f, .86f, 1f)
-private val TAP_TRAVEL = floatArrayOf(0f, .03f, .13f, .36f, .72f, 1.12f)
-private val TAP_SCALE = floatArrayOf(0f, .03f, .14f, .4f, .75f, 1.14f)
-private val TAP_OP = floatArrayOf(1f, 1f, 1f, 1f, .88f, 0f)
+private val TAP_TRAVEL = SmoothCurve(TAP_OFF, floatArrayOf(0f, .03f, .13f, .36f, .72f, 1.12f))
+private val TAP_SCALE = SmoothCurve(TAP_OFF, floatArrayOf(0f, .03f, .14f, .4f, .75f, 1.14f))
+private val TAP_OP = SmoothCurve(TAP_OFF, floatArrayOf(1f, 1f, 1f, 1f, .88f, 0f))
+private val VEIL_OUT = SmoothCurve(
+    floatArrayOf(0f, .32f, .62f, .86f, 1f), floatArrayOf(0f, .06f, .3f, .7f, 1f)
+)
+private val VEIL_BACK = SmoothCurve(
+    floatArrayOf(0f, .3f, .62f, .86f, 1f), floatArrayOf(1f, .62f, .24f, .05f, 0f)
+)
+private val ZOOM_OUT = SmoothCurve(
+    floatArrayOf(0f, .3f, .62f, .85f, 1f),
+    floatArrayOf(1f, 1.012f, 1.045f, 1.085f, 1.12f)
+)
 
 // Variacao deterministica por icone: cada um se solta no seu ritmo, sem
 // sincronia robotica e sem sorteio a cada toque.
@@ -733,9 +798,9 @@ private fun interp(offsets: FloatArray, values: FloatArray, t: Float): Float {
 
 private fun androidx.compose.ui.graphics.GraphicsLayerScope.applyFlight(
     flight: Flight, progress: Float, returning: Boolean, tapped: Boolean,
-    camera: Float
+    camera: Float, returnTotal: Float
 ) {
-    val total = if (returning) 430f else 460f
+    val total = if (returning) returnTotal else 460f
     val delay = if (returning) flight.delayBack else flight.delayOut
     val duration = if (returning) flight.durationBack else flight.durationOut
     val t = ((progress * total - delay) / duration).coerceIn(0f, 1f)
@@ -744,19 +809,19 @@ private fun androidx.compose.ui.graphics.GraphicsLayerScope.applyFlight(
     val opacity: Float
     when {
         returning -> {
-            travel = interp(BACK_OFF, BACK_TRAVEL, t)
-            scaleFrac = interp(BACK_OFF, BACK_SCALE, t)
-            opacity = interp(BACK_OFF, BACK_OP, t)
+            travel = BACK_TRAVEL.at(t)
+            scaleFrac = BACK_SCALE.at(t)
+            opacity = BACK_OP.at(t)
         }
         tapped -> {
-            travel = interp(TAP_OFF, TAP_TRAVEL, t)
-            scaleFrac = interp(TAP_OFF, TAP_SCALE, t)
-            opacity = interp(TAP_OFF, TAP_OP, t)
+            travel = TAP_TRAVEL.at(t)
+            scaleFrac = TAP_SCALE.at(t)
+            opacity = TAP_OP.at(t)
         }
         else -> {
-            travel = interp(OUT_OFF, OUT_TRAVEL, t)
-            scaleFrac = interp(OUT_OFF, OUT_SCALE, t)
-            opacity = interp(OUT_OFF, OUT_OP, t)
+            travel = OUT_TRAVEL.at(t)
+            scaleFrac = OUT_SCALE.at(t)
+            opacity = OUT_OP.at(t)
         }
     }
     translationX = flight.tx * travel + flight.px * travel * travel
@@ -772,29 +837,20 @@ private fun androidx.compose.ui.graphics.GraphicsLayerScope.applyFlight(
     cameraDistance = camera
 }
 
-private fun veilAlpha(progress: Float, returning: Boolean): Float =
+private fun veilAlpha(progress: Float, returning: Boolean, returnTotal: Float): Float =
     if (returning) {
-        val t = ((progress * 430f - 51.6f) / 430f).coerceIn(0f, 1f)
-        interp(
-            floatArrayOf(0f, .3f, .62f, .86f, 1f),
-            floatArrayOf(1f, .62f, .24f, .05f, 0f), t
-        )
+        val t = ((progress * returnTotal - 51.6f) / 430f).coerceIn(0f, 1f)
+        VEIL_BACK.at(t)
     } else {
-        interp(
-            floatArrayOf(0f, .32f, .62f, .86f, 1f),
-            floatArrayOf(0f, .06f, .3f, .7f, 1f), progress
-        )
+        VEIL_OUT.at(progress)
     }
 
-private fun screenZoom(progress: Float, returning: Boolean): Float =
+private fun screenZoom(progress: Float, returning: Boolean, returnTotal: Float): Float =
     if (returning) {
-        val t = ((progress * 430f - 43f) / 430f).coerceIn(0f, 1f)
-        1f + 0.12f * interp(BACK_OFF, BACK_SCALE, t)
+        val t = ((progress * returnTotal - 43f) / 430f).coerceIn(0f, 1f)
+        1f + 0.12f * BACK_SCALE.at(t)
     } else {
-        interp(
-            floatArrayOf(0f, .3f, .62f, .85f, 1f),
-            floatArrayOf(1f, 1.012f, 1.045f, 1.085f, 1.12f), progress
-        )
+        ZOOM_OUT.at(progress)
     }
 
 // ------------------------------------------------------- janelinha viva
@@ -1226,20 +1282,21 @@ private fun HubApp(refresh: Int) {
     // grade real reaparece num desvanecer curto, para uma eventual
     // reordenacao pela ultima vez jogado nao dar salto seco.
     fun returnFromImmersion() {
-        if (immersion == null || immersionReturning) return
+        val current = immersion
+        if (current == null || immersionReturning) return
         immersionReturning = true
         immersionAwaiting = false
         scope.launch {
             immersionProgress.snapTo(0f)
-            immersionProgress.animateTo(1f, tween(430, easing = LinearEasing))
-            val start = withFrameMillis { it }
-            var t = 0f
-            while (t < 1f) {
-                withFrameMillis { frame ->
-                    t = ((frame - start) / 140f).coerceIn(0f, 1f)
-                }
-                overlayAlpha = 1f - t
-            }
+            // A volta dura ate o voo mais longo assentar, como na
+            // previa. Cortar nos 430 ms nominais deixava icones fora do
+            // lugar e o desvanecer seguinte desenhava a grade real e os
+            // icones voando ao mesmo tempo: era a travada da caida. No
+            // fim os icones estao exatamente sobre a grade, entao o
+            // efeito sai direto, sem desvanecer e sem salto.
+            immersionProgress.animateTo(
+                1f, tween(current.returnTotal.roundToInt(), easing = LinearEasing)
+            )
             immersion = null
             immersionReturning = false
             overlayAlpha = 1f
@@ -1294,7 +1351,15 @@ private fun HubApp(refresh: Int) {
                         ty = (rootSize.height / 2f - tappedCenter.y) * 0.5f,
                         px = 0f, py = 0f, ry = 0f, rx = 0f, rz = 0f,
                         scale = 2.6f,
-                        delayOut = 0f, durationOut = 460f * 1.08f,
+                        // Na previa o tocado terminava depois dos 460 ms,
+                        // fundindo com a tela do jogo que entrava por
+                        // cima. Aqui nao ha tela no meio: se ele ainda
+                        // esta visivel quando o jogo e chamado, o
+                        // quadro congelado enquanto o jogo carrega e
+                        // o icone grande parado, a travadinha que o
+                        // Emerson sentiu. Ele apaga dentro dos 460 ms
+                        // e o quadro de espera fica so o fundo escuro.
+                        delayOut = 0f, durationOut = 460f,
                         delayBack = 43f + (v - 0.5f) * 14f,
                         durationBack = 430f * (0.94f + v * 0.1f)
                     )
@@ -1322,7 +1387,13 @@ private fun HubApp(refresh: Int) {
                         scale = 2.25f * (1f + min(distCss / 900f, 0.35f)) *
                             (0.96f + v2 * 0.08f),
                         delayOut = delay,
-                        durationOut = (460f - delay * 0.45f) * (0.97f + v3 * 0.06f),
+                        // Todo voo termina dentro dos 460 ms, pelo
+                        // mesmo motivo do tocado: nada visivel no
+                        // quadro congelado enquanto o jogo carrega.
+                        durationOut = min(
+                            (460f - delay * 0.45f) * (0.97f + v3 * 0.06f),
+                            460f - delay
+                        ),
                         delayBack = 43f + delay * 0.5f + (vBack - 0.5f) * 14f,
                         durationBack = 430f * (0.94f + vBack * 0.1f)
                     )
@@ -1356,16 +1427,31 @@ private fun HubApp(refresh: Int) {
         prefs.recordOpened(game.pkg)
         immersionAwaiting = true
         immersionAwaitingRefresh = refresh
+        val chromeFlights = listOf(
+            chromeFlight(0, -1f), chromeFlight(1, -1f), chromeFlight(2, -1f)
+        )
+        val brandFlight = chromeFlight(2, 1f)
         immersion = Immersion(
             tappedCenter = tappedCenter,
             cells = cells,
-            chrome = listOf(chromeFlight(0, -1f), chromeFlight(1, -1f),
-                chromeFlight(2, -1f)),
-            brand = chromeFlight(2, 1f)
+            chrome = chromeFlights,
+            brand = brandFlight,
+            returnTotal = maxOf(
+                cells.maxOfOrNull { it.flight.delayBack + it.flight.durationBack }
+                    ?: 430f,
+                chromeFlights.maxOf { it.delayBack + it.durationBack },
+                brandFlight.delayBack + brandFlight.durationBack,
+                51.6f + 430f,
+                43f + 430f
+            )
         )
         scope.launch {
             immersionProgress.snapTo(0f)
             immersionProgress.animateTo(1f, tween(460, easing = LinearEasing))
+            // Um quadro para o fundo escuro final ser desenhado antes de
+            // chamar o jogo: sem isso o ultimo quadro visivel ainda tem
+            // o icone grande apagando, congelado enquanto o jogo carrega.
+            withFrameMillis { }
             try {
                 context.startActivity(intent, options)
                 // Seguranca: se o jogo nao chegou a abrir e o e. hub
@@ -1411,7 +1497,7 @@ private fun HubApp(refresh: Int) {
                         .graphicsLayer {
                             val current = immersion
                             alpha = if (current == null) 0f else
-                                veilAlpha(immersionProgress.value, immersionReturning) *
+                                veilAlpha(immersionProgress.value, immersionReturning, current.returnTotal) *
                                     overlayAlpha
                         }
                         .background(Color(0xFF0B0B10))
@@ -1423,7 +1509,8 @@ private fun HubApp(refresh: Int) {
                             val current = immersion
                             if (current != null && rootSize.width > 0) {
                                 val zoom = screenZoom(
-                                    immersionProgress.value, immersionReturning
+                                    immersionProgress.value, immersionReturning,
+                                    current.returnTotal
                                 )
                                 scaleX = zoom
                                 scaleY = zoom
@@ -1444,7 +1531,8 @@ private fun HubApp(refresh: Int) {
                                 applyFlight(
                                     current.chrome[0], immersionProgress.value,
                                     immersionReturning, tapped = false,
-                                    camera = rootSize.width * 2.19f
+                                    camera = rootSize.width * 2.19f,
+                                    returnTotal = current.returnTotal
                                 )
                             }
                         },
@@ -1488,7 +1576,8 @@ private fun HubApp(refresh: Int) {
                                             current.chrome[1],
                                             immersionProgress.value,
                                             immersionReturning, tapped = false,
-                                            camera = rootSize.width * 2.19f
+                                            camera = rootSize.width * 2.19f,
+                                            returnTotal = current.returnTotal
                                         )
                                     }
                                 }
@@ -1533,7 +1622,8 @@ private fun HubApp(refresh: Int) {
                                     current.chrome[if (usageGranted) 2 else 1],
                                     immersionProgress.value,
                                     immersionReturning, tapped = false,
-                                    camera = rootSize.width * 2.19f
+                                    camera = rootSize.width * 2.19f,
+                                    returnTotal = current.returnTotal
                                 )
                             }
                         },
@@ -1683,7 +1773,8 @@ private fun HubApp(refresh: Int) {
                                                     immersionProgress.value,
                                                     immersionReturning,
                                                     tapped = false,
-                                                    camera = rootSize.width * 2.19f
+                                                    camera = rootSize.width * 2.19f,
+                                                    returnTotal = current.returnTotal
                                                 )
                                             }
                                         }
@@ -1756,7 +1847,8 @@ private fun HubApp(refresh: Int) {
                             .graphicsLayer {
                                 val zoom = screenZoom(
                                     immersionProgress.value,
-                                    immersionReturning
+                                    immersionReturning,
+                                    currentImmersion.returnTotal
                                 )
                                 scaleX = zoom
                                 scaleY = zoom
@@ -1792,7 +1884,8 @@ private fun HubApp(refresh: Int) {
                                             immersionProgress.value,
                                             immersionReturning,
                                             tapped = cell.tapped,
-                                            camera = rootSize.width * 2.19f
+                                            camera = rootSize.width * 2.19f,
+                                            returnTotal = currentImmersion.returnTotal
                                         )
                                     }
                             ) {
@@ -1814,12 +1907,15 @@ private fun HubApp(refresh: Int) {
                                                 icon,
                                                 contentDescription = cell.game.name,
                                                 contentScale = ContentScale.Crop,
-                                                // Em voo, filtro medio:
-                                                // o alto em escala
-                                                // grande custava GPU
-                                                // bem no fim do avanco,
-                                                // com os icones maiores.
-                                                filterQuality = FilterQuality.Medium,
+                                                // Em voo, filtro baixo:
+                                                // em movimento nao se
+                                                // percebe, e nao gera
+                                                // mipmaps da arte grande
+                                                // bem quando os icones
+                                                // estao maiores e a GPU
+                                                // mais carregada. Parado
+                                                // na grade continua alto.
+                                                filterQuality = FilterQuality.Low,
                                                 modifier = Modifier.fillMaxSize()
                                                     .clip(RoundedCornerShape(22.dp))
                                             )
