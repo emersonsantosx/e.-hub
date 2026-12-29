@@ -24,6 +24,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -798,6 +799,112 @@ private fun screenZoom(progress: Float, returning: Boolean): Float =
         )
     }
 
+// ------------------------------------------------------- janelinha viva
+//
+// Animacao aprovada pelo Emerson na previa Viva: a janelinha cresce a
+// partir da pontinha ancorada no icone, escala de 0,76 com respiro ate
+// 1,025 e assenta, itens em cascata leve a partir do icone, fundo
+// escurecendo suave e o icone pressionado respirando junto. Abrir leva
+// 345 ms, fechar 240 ms pelo caminho inverso, com o respiro de saida.
+// So transformacao e opacidade lidas dentro dos graphicsLayer, sem
+// recompor a tela a cada quadro. Interromper no meio, arrastando ou
+// segurando de novo, parte do quadro atual e mistura para o novo caminho
+// em 90 ms, sem salto seco.
+
+private data class SheetVisual(
+    val scale: Float, val shiftDp: Float, val alpha: Float,
+    val scrim: Float, val iconScale: Float
+)
+
+private data class SheetItemVisual(
+    val scale: Float, val shiftDp: Float, val alpha: Float
+)
+
+private val SHEET_EASE_OUT = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+private val SHEET_EASE_IN = CubicBezierEasing(0.5f, 0f, 0.75f, 0f)
+
+private fun sheetVisualAt(t: Float, closing: Boolean): SheetVisual =
+    if (!closing) {
+        val off = floatArrayOf(0f, .38f, .68f, .86f, 1f)
+        val scrimT = (t * 345f / 300f).coerceIn(0f, 1f)
+        SheetVisual(
+            scale = interp(off, floatArrayOf(.76f, .94f, 1.025f, .996f, 1f), t),
+            shiftDp = interp(off, floatArrayOf(24f, 8f, -2f, .5f, 0f), t),
+            alpha = interp(off, floatArrayOf(0f, .6f, .97f, 1f, 1f), t),
+            scrim = .34f * interp(
+                floatArrayOf(0f, .45f, 1f), floatArrayOf(0f, .55f, 1f), scrimT
+            ),
+            iconScale = interp(
+                floatArrayOf(0f, .55f, 1f), floatArrayOf(.93f, 1.045f, 1f),
+                SHEET_EASE_OUT.transform(t)
+            )
+        )
+    } else {
+        val q = 1f - t
+        val off = floatArrayOf(0f, 1f / 3f, 2f / 3f, 1f)
+        val scrimT = (q * 240f / 215f).coerceIn(0f, 1f)
+        SheetVisual(
+            scale = interp(off, floatArrayOf(1f, 1.012f, .94f, .80f), q),
+            shiftDp = interp(off, floatArrayOf(0f, -2f, 10f, 20f), q),
+            alpha = interp(off, floatArrayOf(1f, 1f, .75f, 0f), q),
+            scrim = .34f * interp(
+                floatArrayOf(0f, .55f, 1f), floatArrayOf(1f, .45f, 0f), scrimT
+            ),
+            iconScale = 1f
+        )
+    }
+
+// Cinco grupos em cascata: nome, Fixar, Informacoes, Remover e a fileira
+// de baixo. O mais perto do icone aparece primeiro; fechar desfaz a
+// cascata, o mais longe some primeiro.
+private fun sheetItemVisualAt(
+    index: Int, t: Float, closing: Boolean, above: Boolean
+): SheetItemVisual =
+    if (!closing) {
+        val order = if (above) 4 - index else index
+        val local = ((t * 345f - order * 24f) / 245f).coerceIn(0f, 1f)
+        val eased = SHEET_EASE_OUT.transform(local)
+        val off = floatArrayOf(0f, .6f, 1f)
+        SheetItemVisual(
+            scale = interp(off, floatArrayOf(.96f, .988f, 1f), eased),
+            shiftDp = interp(off, floatArrayOf(14f, 3.5f, 0f), eased),
+            alpha = interp(off, floatArrayOf(0f, .85f, 1f), eased)
+        )
+    } else {
+        val q = 1f - t
+        val order = if (above) index else 4 - index
+        val local = ((q * 240f - order * 12f) / 165f).coerceIn(0f, 1f)
+        val eased = SHEET_EASE_IN.transform(local)
+        SheetItemVisual(
+            scale = 1f - .02f * eased,
+            shiftDp = 10f * eased,
+            alpha = 1f - eased
+        )
+    }
+
+private fun blendSheetVisual(
+    from: SheetVisual?, to: SheetVisual, blend: Float
+): SheetVisual {
+    if (from == null || blend >= 1f) return to
+    fun mix(a: Float, b: Float) = a + (b - a) * blend
+    return SheetVisual(
+        mix(from.scale, to.scale), mix(from.shiftDp, to.shiftDp),
+        mix(from.alpha, to.alpha), mix(from.scrim, to.scrim),
+        mix(from.iconScale, to.iconScale)
+    )
+}
+
+private fun blendSheetItemVisual(
+    from: SheetItemVisual?, to: SheetItemVisual, blend: Float
+): SheetItemVisual {
+    if (from == null || blend >= 1f) return to
+    fun mix(a: Float, b: Float) = a + (b - a) * blend
+    return SheetItemVisual(
+        mix(from.scale, to.scale), mix(from.shiftDp, to.shiftDp),
+        mix(from.alpha, to.alpha)
+    )
+}
+
 // ---------------------------------------------------------------- tela
 
 @Composable
@@ -850,8 +957,62 @@ private fun HubApp(refresh: Int) {
     // nem fechar a janela no soltar. Soltou sem arrastar, o fundo volta a
     // fechar tocando fora.
     var sheetHolding by remember { mutableStateOf(false) }
+    // Janelinha Viva: progresso da abertura lido so dentro dos
+    // graphicsLayer. sheetGame manda abrir ou fechar; a janela continua
+    // na tela durante o fechamento e some so no fim, sem corte seco.
+    var sheetActive by remember { mutableStateOf(false) }
+    var sheetClosing by remember { mutableStateOf(false) }
+    var sheetAbove by remember { mutableStateOf(true) }
+    var lastSheet by remember { mutableStateOf<Game?>(null) }
+    var lastSheetAnchor by remember { mutableStateOf<Rect?>(null) }
+    val sheetProgress = remember { Animatable(0f) }
+    val sheetBlend = remember { Animatable(1f) }
+    var sheetFrom by remember { mutableStateOf<SheetVisual?>(null) }
+    var sheetItemsFrom by remember { mutableStateOf<List<SheetItemVisual>?>(null) }
+    fun currentSheetVisual(): SheetVisual = blendSheetVisual(
+        sheetFrom, sheetVisualAt(sheetProgress.value, sheetClosing),
+        sheetBlend.value
+    )
+    fun currentSheetItemVisual(index: Int): SheetItemVisual =
+        blendSheetItemVisual(
+            sheetItemsFrom?.getOrNull(index),
+            sheetItemVisualAt(index, sheetProgress.value, sheetClosing, sheetAbove),
+            sheetBlend.value
+        )
     LaunchedEffect(sheetGame) {
-        if (sheetGame == null) sheetHolding = false
+        if (sheetGame != null) {
+            if (!sheetActive) {
+                sheetActive = true
+                sheetClosing = false
+                sheetFrom = null
+                sheetItemsFrom = null
+                sheetProgress.snapTo(0f)
+                sheetBlend.snapTo(1f)
+            } else if (sheetClosing) {
+                // Segurou de novo no meio do fechamento: parte do quadro
+                // atual, como na previa, sem salto de volta ao inicio.
+                sheetFrom = currentSheetVisual()
+                sheetItemsFrom = (0..4).map { currentSheetItemVisual(it) }
+                sheetClosing = false
+                sheetBlend.snapTo(0f)
+                scope.launch { sheetBlend.animateTo(1f, tween(90)) }
+            }
+            sheetProgress.animateTo(1f, tween(345, easing = LinearEasing))
+        } else if (sheetActive) {
+            sheetHolding = false
+            sheetFrom = currentSheetVisual()
+            sheetItemsFrom = (0..4).map { currentSheetItemVisual(it) }
+            sheetClosing = true
+            sheetBlend.snapTo(0f)
+            scope.launch { sheetBlend.animateTo(1f, tween(90)) }
+            sheetProgress.animateTo(0f, tween(240, easing = LinearEasing))
+            sheetActive = false
+            sheetClosing = false
+            sheetFrom = null
+            sheetItemsFrom = null
+            lastSheet = null
+            lastSheetAnchor = null
+        }
     }
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
     var sheetSize by remember { mutableStateOf(IntSize.Zero) }
@@ -1194,12 +1355,15 @@ private fun HubApp(refresh: Int) {
 
     BackHandler(
         enabled = immersion != null || menuOpen || sheetGame != null ||
-            addOpen || selecting
+            sheetActive || addOpen || selecting
     ) {
         when {
             immersion != null -> {}
             addOpen -> addOpen = false
             sheetGame != null -> sheetGame = null
+            // Fechamento da janelinha em andamento: voltar nao fecha o
+            // aplicativo no meio da animacao.
+            sheetActive -> {}
             menuOpen -> menuOpen = false
             selecting -> {
                 selecting = false
@@ -1386,6 +1550,14 @@ private fun HubApp(refresh: Int) {
                                     selected = game.pkg in selected,
                                     selecting = selecting,
                                     dragging = dragging,
+                                    sheetIconScale = if (
+                                        sheetActive && draggingPkg == null &&
+                                        lastSheet?.pkg == game.pkg
+                                    ) {
+                                        { currentSheetVisual().iconScale }
+                                    } else {
+                                        null
+                                    },
                                     modifier = (if (dragging) {
                                         Modifier
                                             .zIndex(2f)
@@ -1706,33 +1878,8 @@ private fun HubApp(refresh: Int) {
                 // Janela ao pressionar e segurar: sobre o aplicativo, ancorada
                 // no icone pressionado, como no Gaming Hub. Abre acima do
                 // icone quando cabe e abaixo quando nao cabe, com a pontinha
-                // apontando para ele.
-                AnimatedVisibility(
-                    visible = sheetGame != null,
-                    enter = fadeIn(tween(220)),
-                    exit = fadeOut(tween(180))
-                ) {
-                    Box(
-                        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.28f))
-                            .then(
-                                // Enquanto o dedo segura o icone, o fundo
-                                // nao entra no gesto: a janela fica aberta
-                                // e o arrasto continua com a celula.
-                                if (sheetHolding) {
-                                    Modifier
-                                } else {
-                                    Modifier.clickable(
-                                        interactionSource = remember {
-                                            MutableInteractionSource()
-                                        },
-                                        indication = null
-                                    ) { sheetGame = null }
-                                }
-                            )
-                    )
-                }
-                var lastSheet by remember { mutableStateOf<Game?>(null) }
-                var lastSheetAnchor by remember { mutableStateOf<Rect?>(null) }
+                // apontando para ele, crescendo da pontinha com o respiro
+                // da previa Viva.
                 if (sheetGame != null) {
                     lastSheet = sheetGame
                     lastSheetAnchor = sheetAnchor
@@ -1743,7 +1890,7 @@ private fun HubApp(refresh: Int) {
                 val sheetHeightPx = if (sheetSize.height > 0) {
                     sheetSize.height.toFloat()
                 } else {
-                    with(density) { 248.dp.toPx() }
+                    with(density) { 242.dp.toPx() }
                 }
                 val marginPx = with(density) { 12.dp.toPx() }
                 val gapPx = with(density) { 12.dp.toPx() }
@@ -1779,30 +1926,56 @@ private fun HubApp(refresh: Int) {
                         sheetWidthPx - with(density) { 28.dp.toPx() }
                     )
                 }
-                AnimatedVisibility(
-                    visible = sheetGame != null,
-                    enter = fadeIn(tween(200)) + scaleIn(
-                        tween(200), initialScale = 0.94f,
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
-                            tipXPx / sheetWidthPx, if (tipAbove) 1f else 0f
-                        )
-                    ),
-                    exit = fadeOut(tween(160)) + scaleOut(
-                        tween(160), targetScale = 0.96f,
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(
-                            tipXPx / sheetWidthPx, if (tipAbove) 1f else 0f
-                        )
-                    ),
-                    modifier = Modifier
-                        .offset { IntOffset(sheetX.roundToInt(), sheetY.roundToInt()) }
-                        .onSizeChanged { sheetSize = it }
-                ) {
-                    if (sheet != null) {
+                if (sheetGame != null) sheetAbove = tipAbove
+                if (sheetActive && sheet != null) {
+                    // Fundo escurecendo suave junto da abertura. Enquanto o
+                    // dedo segura o icone, o fundo nao entra no gesto: a
+                    // janela fica aberta e o arrasto continua com a celula.
+                    // Soltou sem arrastar, tocar fora fecha. Durante o
+                    // fechamento ele so segura o toque, para nada abrir
+                    // por baixo no meio da animacao.
+                    Box(
+                        Modifier.fillMaxSize()
+                            .graphicsLayer { alpha = currentSheetVisual().scrim }
+                            .background(Color.Black)
+                            .then(
+                                if (sheetHolding) {
+                                    Modifier
+                                } else {
+                                    Modifier.clickable(
+                                        interactionSource = remember {
+                                            MutableInteractionSource()
+                                        },
+                                        indication = null
+                                    ) { if (sheetGame != null) sheetGame = null }
+                                }
+                            )
+                    )
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(sheetX.roundToInt(), sheetY.roundToInt()) }
+                            .onSizeChanged { sheetSize = it }
+                            .graphicsLayer {
+                                val visual = currentSheetVisual()
+                                scaleX = visual.scale
+                                scaleY = visual.scale
+                                alpha = visual.alpha
+                                translationY = (if (tipAbove) 1f else -1f) *
+                                    visual.shiftDp.dp.toPx()
+                                transformOrigin = TransformOrigin(
+                                    tipXPx / sheetWidthPx,
+                                    if (tipAbove) 1f else 0f
+                                )
+                            }
+                    ) {
                         Box {
                             GameSheet(
                                 game = sheet,
                                 palette = palette,
                                 pinned = sheet.pkg in pinned,
+                                enabled = sheetGame != null,
+                                itemVisual = { currentSheetItemVisual(it) },
+                                above = tipAbove,
                                 onPin = {
                                     pinned = if (sheet.pkg in pinned) pinned - sheet.pkg else pinned + sheet.pkg
                                     prefs.savePinned(pinned)
@@ -2019,6 +2192,7 @@ private fun GameCell(
     selected: Boolean,
     selecting: Boolean,
     dragging: Boolean,
+    sheetIconScale: (() -> Float)? = null,
     modifier: Modifier = Modifier,
     onPositioned: (Rect) -> Unit = {},
     onClick: () -> Unit,
@@ -2201,7 +2375,14 @@ private fun GameCell(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { scaleX = scale; scaleY = scale },
+                    .graphicsLayer {
+                        // Com a janelinha aberta o icone respira junto,
+                        // como na previa; arrastando, vale o levantamento
+                        // do arrasto.
+                        val iconScale = sheetIconScale?.invoke() ?: scale
+                        scaleX = iconScale
+                        scaleY = iconScale
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 val icon = rememberIcon(game)
@@ -2369,11 +2550,34 @@ private fun SubMenuItem(label: String, palette: Palette, checked: Boolean, onCli
     }
 }
 
+// Um grupo da cascata da janelinha: so transformacao e opacidade,
+// lidas dentro do graphicsLayer a cada quadro.
+@Composable
+private fun SheetCascade(
+    index: Int,
+    above: Boolean,
+    itemVisual: (Int) -> SheetItemVisual,
+    content: @Composable () -> Unit
+) {
+    Box(
+        Modifier.graphicsLayer {
+            val visual = itemVisual(index)
+            scaleX = visual.scale
+            scaleY = visual.scale
+            alpha = visual.alpha
+            translationY = (if (above) 1f else -1f) * visual.shiftDp.dp.toPx()
+        }
+    ) { content() }
+}
+
 @Composable
 private fun GameSheet(
     game: Game,
     palette: Palette,
     pinned: Boolean,
+    enabled: Boolean,
+    itemVisual: (Int) -> SheetItemVisual,
+    above: Boolean,
     onPin: () -> Unit,
     onInfo: () -> Unit,
     onRemove: () -> Unit,
@@ -2389,23 +2593,33 @@ private fun GameSheet(
             .border(1.dp, palette.menuLine, RoundedCornerShape(24.dp))
             .padding(start = 8.dp, end = 8.dp, top = 16.dp, bottom = 8.dp)
     ) {
-        Text(
-            game.name, color = palette.text, fontSize = 17.5.sp, fontWeight = FontWeight(650),
-            textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp)
-        )
+        SheetCascade(0, above, itemVisual) {
+            Text(
+                game.name, color = palette.text, fontSize = 17.5.sp, fontWeight = FontWeight(650),
+                textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp)
+            )
+        }
         Spacer(Modifier.height(8.dp))
-        SheetItem(
-            if (pinned) "Desafixar do topo" else "Fixar no topo",
-            Icons.Filled.PushPin, palette, onPin
-        )
-        SheetItem("Informações", Icons.Filled.Info, palette, onInfo)
-        SheetItem("Remover do e. hub", Icons.Filled.Delete, palette, onRemove)
+        SheetCascade(1, above, itemVisual) {
+            SheetItem(
+                if (pinned) "Desafixar do topo" else "Fixar no topo",
+                Icons.Filled.PushPin, palette, enabled, onPin
+            )
+        }
+        SheetCascade(2, above, itemVisual) {
+            SheetItem("Informações", Icons.Filled.Info, palette, enabled, onInfo)
+        }
+        SheetCascade(3, above, itemVisual) {
+            SheetItem("Remover do e. hub", Icons.Filled.Delete, palette, enabled, onRemove)
+        }
         Spacer(Modifier.height(4.dp))
         Box(Modifier.fillMaxWidth().height(1.dp).background(palette.menuLine))
-        Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
-            SheetFoot("Selecionar", Icons.Filled.CheckCircle, palette, Modifier.weight(1f), onSelect)
-            SheetFoot("Desinstalar", Icons.Filled.RemoveCircleOutline, palette, Modifier.weight(1f), onUninstall)
+        SheetCascade(4, above, itemVisual) {
+            Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                SheetFoot("Selecionar", Icons.Filled.CheckCircle, palette, Modifier.weight(1f), enabled, onSelect)
+                SheetFoot("Desinstalar", Icons.Filled.RemoveCircleOutline, palette, Modifier.weight(1f), enabled, onUninstall)
+            }
         }
     }
 }
@@ -2415,13 +2629,14 @@ private fun SheetItem(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     palette: Palette,
+    enabled: Boolean,
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(13.dp))
-            .clickable { onClick() }
+            .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 15.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -2437,12 +2652,13 @@ private fun SheetFoot(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     palette: Palette,
     modifier: Modifier = Modifier,
+    enabled: Boolean,
     onClick: () -> Unit
 ) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(13.dp))
-            .clickable { onClick() }
+            .clickable(enabled = enabled) { onClick() }
             .padding(vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
