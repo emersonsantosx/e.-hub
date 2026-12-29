@@ -1,5 +1,6 @@
 package com.emery.hub
 
+import android.app.ActivityOptions
 import android.app.AppOpsManager
 import android.app.usage.UsageStatsManager
 import android.content.Context
@@ -13,6 +14,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.provider.Settings
@@ -21,6 +23,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -88,6 +92,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -109,6 +114,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -153,7 +159,10 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 class MainActivity : ComponentActivity() {
     private var refresh by mutableIntStateOf(0)
@@ -161,7 +170,21 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // A abertura do sistema nao pode interferir no efeito de imersao:
+        // nenhuma animacao de janela ao abrir ou fechar o e. hub.
+        if (Build.VERSION.SDK_INT >= 34) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        }
         setContent { HubApp(refresh) }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (Build.VERSION.SDK_INT < 34) {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     override fun onResume() {
@@ -644,6 +667,137 @@ private val EmeryFont = FontFamily(
     Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.ExtraBold)
 )
 
+// ------------------------------------------------------- efeito imersao
+//
+// Efeito aprovado pelo Emerson na previa: ao tocar num jogo, a grade vem
+// na direcao do usuario a partir do icone tocado, os outros icones se
+// soltam pelos lados com variacao natural, o tocado vem para a frente, o
+// fundo escurece e o jogo abre direto no fim, sem tela de transicao e sem
+// a animacao de abertura do Android por cima. Na volta ao e. hub, os
+// icones convergem de volta para os lugares deles. Tempos e curvas sao os
+// da previa aprovada: avanco de 460 ms, volta de 430 ms, curvas moldadas
+// a mao, quase nada no comeco e acelerando conforme passa pelo usuario,
+// opacidade segurando ate tarde. So transformacao e opacidade, sem
+// desfoque nem sombra animada, para rodar leve.
+
+private data class Flight(
+    val tx: Float, val ty: Float, val px: Float, val py: Float,
+    val ry: Float, val rx: Float, val rz: Float, val scale: Float,
+    val delayOut: Float, val durationOut: Float,
+    val delayBack: Float, val durationBack: Float
+)
+
+private data class ImmersionCell(
+    val game: Game, val rect: Rect, val flight: Flight, val tapped: Boolean
+)
+
+private data class Immersion(
+    val tappedCenter: Offset,
+    val cells: List<ImmersionCell>,
+    val chrome: List<Flight>,
+    val brand: Flight,
+    val returning: Boolean = false,
+    val awaitingReturn: Boolean = false
+)
+
+private val OUT_OFF = floatArrayOf(0f, .18f, .38f, .58f, .78f, 1f)
+private val OUT_TRAVEL = floatArrayOf(0f, .035f, .13f, .32f, .62f, 1f)
+private val OUT_SCALE = floatArrayOf(0f, .02f, .09f, .26f, .58f, 1f)
+private val OUT_OP = floatArrayOf(1f, 1f, .98f, .93f, .6f, 0f)
+private val BACK_OFF = floatArrayOf(0f, .2f, .42f, .64f, .82f, .93f, 1f)
+private val BACK_TRAVEL = floatArrayOf(1f, .66f, .38f, .17f, .045f, -.012f, 0f)
+private val BACK_SCALE = floatArrayOf(1f, .7f, .42f, .18f, .04f, -.008f, 0f)
+private val BACK_OP = floatArrayOf(0f, .3f, .68f, .93f, 1f, 1f, 1f)
+private val TAP_OFF = floatArrayOf(0f, .22f, .45f, .68f, .86f, 1f)
+private val TAP_TRAVEL = floatArrayOf(0f, .03f, .13f, .36f, .72f, 1.12f)
+private val TAP_SCALE = floatArrayOf(0f, .03f, .14f, .4f, .75f, 1.14f)
+private val TAP_OP = floatArrayOf(1f, 1f, 1f, 1f, .88f, 0f)
+
+// Variacao deterministica por icone: cada um se solta no seu ritmo, sem
+// sincronia robotica e sem sorteio a cada toque.
+private fun vary(seed: Int): Float {
+    val x = sin(seed * 127.1 + 311.7) * 43758.5453
+    return (x - kotlin.math.floor(x)).toFloat()
+}
+
+private fun interp(offsets: FloatArray, values: FloatArray, t: Float): Float {
+    val clamped = t.coerceIn(0f, 1f)
+    for (i in 1 until offsets.size) {
+        if (clamped <= offsets[i]) {
+            val span = offsets[i] - offsets[i - 1]
+            val f = if (span <= 0f) 0f else (clamped - offsets[i - 1]) / span
+            return values[i - 1] + (values[i] - values[i - 1]) * f
+        }
+    }
+    return values.last()
+}
+
+private fun androidx.compose.ui.graphics.GraphicsLayerScope.applyFlight(
+    flight: Flight, progress: Float, returning: Boolean, tapped: Boolean,
+    camera: Float
+) {
+    val total = if (returning) 430f else 460f
+    val delay = if (returning) flight.delayBack else flight.delayOut
+    val duration = if (returning) flight.durationBack else flight.durationOut
+    val t = ((progress * total - delay) / duration).coerceIn(0f, 1f)
+    val travel: Float
+    val scaleFrac: Float
+    val opacity: Float
+    when {
+        returning -> {
+            travel = interp(BACK_OFF, BACK_TRAVEL, t)
+            scaleFrac = interp(BACK_OFF, BACK_SCALE, t)
+            opacity = interp(BACK_OFF, BACK_OP, t)
+        }
+        tapped -> {
+            travel = interp(TAP_OFF, TAP_TRAVEL, t)
+            scaleFrac = interp(TAP_OFF, TAP_SCALE, t)
+            opacity = interp(TAP_OFF, TAP_OP, t)
+        }
+        else -> {
+            travel = interp(OUT_OFF, OUT_TRAVEL, t)
+            scaleFrac = interp(OUT_OFF, OUT_SCALE, t)
+            opacity = interp(OUT_OFF, OUT_OP, t)
+        }
+    }
+    translationX = flight.tx * travel + flight.px * travel * travel
+    translationY = flight.ty * travel + flight.py * travel * travel
+    rotationY = flight.ry * scaleFrac
+    rotationX = flight.rx * scaleFrac
+    rotationZ = flight.rz * travel
+    val startScale = if (tapped && !returning) 0.965f else 1f
+    val s = startScale + (flight.scale - startScale) * scaleFrac
+    scaleX = s
+    scaleY = s
+    alpha = opacity
+    cameraDistance = camera
+}
+
+private fun veilAlpha(progress: Float, returning: Boolean): Float =
+    if (returning) {
+        val t = ((progress * 430f - 51.6f) / 430f).coerceIn(0f, 1f)
+        interp(
+            floatArrayOf(0f, .3f, .62f, .86f, 1f),
+            floatArrayOf(1f, .62f, .24f, .05f, 0f), t
+        )
+    } else {
+        interp(
+            floatArrayOf(0f, .32f, .62f, .86f, 1f),
+            floatArrayOf(0f, .06f, .3f, .7f, 1f), progress
+        )
+    }
+
+private fun screenZoom(progress: Float, returning: Boolean): Float =
+    if (returning) {
+        val t = ((progress * 430f - 43f) / 430f).coerceIn(0f, 1f)
+        1f + 0.12f * interp(BACK_OFF, BACK_SCALE, t)
+    } else {
+        interp(
+            floatArrayOf(0f, .3f, .62f, .85f, 1f),
+            floatArrayOf(1f, 1.012f, 1.045f, 1.085f, 1.12f), progress
+        )
+    }
+
 // ---------------------------------------------------------------- tela
 
 @Composable
@@ -705,6 +859,27 @@ private fun HubApp(refresh: Int) {
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pill by remember { mutableStateOf<String?>(null) }
+    // Efeito de imersao ao abrir um jogo: posicoes reais das celulas na
+    // tela, guardadas fora do estado para nao recompor a grade a cada
+    // rolagem, e o progresso lido so dentro dos graphicsLayer, para o
+    // movimento nao recompor a tela a cada quadro.
+    val cellRects = remember { HashMap<String, Rect>() }
+    var immersion by remember { mutableStateOf<Immersion?>(null) }
+    val immersionProgress = remember { Animatable(0f) }
+    var overlayAlpha by remember { mutableFloatStateOf(1f) }
+    var hubResumed by remember { mutableStateOf(true) }
+    val lifecycleOwner = context as ComponentActivity
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> hubResumed = true
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> hubResumed = false
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var pillTick by remember { mutableIntStateOf(0) }
     fun showPill(text: String) {
         pill = text
@@ -869,23 +1044,160 @@ private fun HubApp(refresh: Int) {
         }
     }
 
+    // Volta do efeito: os icones convergem para os lugares deles e a
+    // grade real reaparece num desvanecer curto, para uma eventual
+    // reordenacao pela ultima vez jogado nao dar salto seco.
+    fun returnFromImmersion() {
+        val current = immersion ?: return
+        if (current.returning) return
+        immersion = current.copy(returning = true, awaitingReturn = false)
+        scope.launch {
+            immersionProgress.snapTo(0f)
+            immersionProgress.animateTo(1f, tween(430, easing = LinearEasing))
+            val start = withFrameMillis { it }
+            var t = 0f
+            while (t < 1f) {
+                withFrameMillis { frame ->
+                    t = ((frame - start) / 140f).coerceIn(0f, 1f)
+                }
+                overlayAlpha = 1f - t
+            }
+            immersion = null
+            overlayAlpha = 1f
+        }
+    }
+
+    // Ao voltar para o e. hub depois do jogo, a convergencia roda.
+    LaunchedEffect(refresh) {
+        if (immersion?.awaitingReturn == true) returnFromImmersion()
+    }
+
     fun launch(game: Game) {
+        if (immersion != null) return
         val intent = context.packageManager.getLaunchIntentForPackage(game.pkg)
         if (intent == null) {
             showPill("Não deu para abrir ${game.name}")
             return
         }
-        try {
-            context.startActivity(intent)
-            prefs.recordOpened(game.pkg)
-            showPill("Abrindo ${game.name}")
-        } catch (e: Exception) {
-            showPill("Não deu para abrir ${game.name}")
+        // Sem a animacao de abertura do Android por cima do efeito.
+        intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+        val options = ActivityOptions.makeCustomAnimation(context, 0, 0).toBundle()
+        val tappedRect = cellRects[game.pkg]
+        if (tappedRect == null || rootSize.width == 0) {
+            try {
+                context.startActivity(intent, options)
+                prefs.recordOpened(game.pkg)
+            } catch (e: Exception) {
+                showPill("Não deu para abrir ${game.name}")
+            }
+            return
+        }
+        val tappedCenter = tappedRect.center
+        val densityValue = density.density
+        val travelBase = with(density) { 70.dp.toPx() }
+        val visibleKeys = gridState.layoutInfo.visibleItemsInfo
+            .mapNotNull { it.key as? String }.toSet()
+        val cells = shown.withIndex()
+            .filter { it.value.pkg in visibleKeys && cellRects.containsKey(it.value.pkg) }
+            .map { (index, cellGame) ->
+                val rect = cellRects.getValue(cellGame.pkg)
+                val tapped = cellGame.pkg == game.pkg
+                val flight = if (tapped) {
+                    val v = vary(index + 61)
+                    Flight(
+                        tx = (rootSize.width / 2f - tappedCenter.x) * 0.5f,
+                        ty = (rootSize.height / 2f - tappedCenter.y) * 0.5f,
+                        px = 0f, py = 0f, ry = 0f, rx = 0f, rz = 0f,
+                        scale = 2.6f,
+                        delayOut = 0f, durationOut = 460f * 1.08f,
+                        delayBack = 43f + (v - 0.5f) * 14f,
+                        durationBack = 430f * (0.94f + v * 0.1f)
+                    )
+                } else {
+                    val dx = rect.center.x - tappedCenter.x
+                    val dy = rect.center.y - tappedCenter.y
+                    val dist = sqrt(dx * dx + dy * dy).coerceAtLeast(1f)
+                    val ux = dx / dist
+                    val uy = dy / dist
+                    val v = vary(index + 1)
+                    val v2 = vary(index + 21)
+                    val v3 = vary(index + 37)
+                    val distCss = dist / densityValue
+                    val travel = (travelBase + dist * 0.95f) * (0.94f + v * 0.12f)
+                    val drift = (v3 - 0.5f) * with(density) { 30.dp.toPx() }
+                    val delay = (distCss * 0.13f * (0.7f + v * 0.6f) +
+                        (v2 - 0.5f) * 16f).coerceIn(0f, 460f * 0.24f)
+                    val vBack = vary(index + 61)
+                    Flight(
+                        tx = ux * travel, ty = uy * travel,
+                        px = -uy * drift, py = ux * drift,
+                        ry = ux * 42f * (0.85f + v3 * 0.3f),
+                        rx = -uy * 42f * 0.72f * (0.85f + v2 * 0.3f),
+                        rz = (v2 - 0.5f) * 5f,
+                        scale = 2.25f * (1f + min(distCss / 900f, 0.35f)) *
+                            (0.96f + v2 * 0.08f),
+                        delayOut = delay,
+                        durationOut = (460f - delay * 0.45f) * (0.97f + v3 * 0.06f),
+                        delayBack = 43f + delay * 0.5f + (vBack - 0.5f) * 14f,
+                        durationBack = 430f * (0.94f + vBack * 0.1f)
+                    )
+                }
+                ImmersionCell(cellGame, rect, flight, tapped)
+            }
+        fun chromeFlight(k: Int, directionY: Float): Flight {
+            val v = vary(41 + k * 7)
+            val vDelay = vary(53 + k * 7)
+            val vBack = vary(71 + k * 7)
+            return Flight(
+                tx = 0f,
+                ty = directionY * with(density) { 104.dp.toPx() } *
+                    (0.94f + v * 0.12f),
+                px = (v - 0.5f) * with(density) { 18.dp.toPx() }, py = 0f,
+                ry = 0f, rx = -directionY * 9f * (0.8f + v * 0.4f),
+                rz = (v - 0.5f) * 2.4f,
+                scale = 1f + 1.25f * 0.45f * (0.95f + v * 0.1f),
+                delayOut = k * 16f + vDelay * 18f,
+                durationOut = 460f * (0.78f + vDelay * 0.1f),
+                delayBack = 430f * 0.16f + k * 16f + vBack * 16f,
+                durationBack = 430f * (0.82f + vBack * 0.1f)
+            )
+        }
+        pill = null
+        overlayAlpha = 1f
+        immersion = Immersion(
+            tappedCenter = tappedCenter,
+            cells = cells,
+            chrome = listOf(chromeFlight(0, -1f), chromeFlight(1, -1f),
+                chromeFlight(2, -1f)),
+            brand = chromeFlight(2, 1f)
+        )
+        scope.launch {
+            immersionProgress.snapTo(0f)
+            immersionProgress.animateTo(1f, tween(460, easing = LinearEasing))
+            try {
+                context.startActivity(intent, options)
+                prefs.recordOpened(game.pkg)
+                immersion = immersion?.copy(awaitingReturn = true)
+                // Seguranca: se o jogo nao chegou a abrir e o e. hub
+                // continuou na frente, converge de volta em vez de ficar
+                // preso no fundo escuro.
+                delay(1500)
+                if (immersion?.awaitingReturn == true && hubResumed) {
+                    returnFromImmersion()
+                }
+            } catch (e: Exception) {
+                showPill("Não deu para abrir ${game.name}")
+                returnFromImmersion()
+            }
         }
     }
 
-    BackHandler(enabled = menuOpen || sheetGame != null || addOpen || selecting) {
+    BackHandler(
+        enabled = immersion != null || menuOpen || sheetGame != null ||
+            addOpen || selecting
+    ) {
         when {
+            immersion != null -> {}
             addOpen -> addOpen = false
             sheetGame != null -> sheetGame = null
             menuOpen -> menuOpen = false
@@ -899,15 +1211,50 @@ private fun HubApp(refresh: Int) {
     MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
         Surface(modifier = Modifier.fillMaxSize(), color = palette.bg) {
             Box(modifier = Modifier.fillMaxSize().onSizeChanged { rootSize = it }) {
+                // Veu escuro do efeito, atras da tela: o fundo escurece no
+                // mesmo ritmo do avanco, como na previa.
+                Box(
+                    Modifier.fillMaxSize()
+                        .graphicsLayer {
+                            val current = immersion
+                            alpha = if (current == null) 0f else
+                                veilAlpha(immersionProgress.value, current.returning) *
+                                    overlayAlpha
+                        }
+                        .background(Color(0xFF0B0B10))
+                )
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .graphicsLayer {
+                            val current = immersion
+                            if (current != null && rootSize.width > 0) {
+                                val zoom = screenZoom(
+                                    immersionProgress.value, current.returning
+                                )
+                                scaleX = zoom
+                                scaleY = zoom
+                                transformOrigin = TransformOrigin(
+                                    current.tappedCenter.x / rootSize.width,
+                                    current.tappedCenter.y / rootSize.height
+                                )
+                            }
+                        }
                         .statusBarsPadding()
                         .padding(horizontal = 18.dp)
                 ) {
                     Spacer(Modifier.height(30.dp))
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().graphicsLayer {
+                            val current = immersion
+                            if (current != null) {
+                                applyFlight(
+                                    current.chrome[0], immersionProgress.value,
+                                    current.returning, tapped = false,
+                                    camera = rootSize.width * 2.19f
+                                )
+                            }
+                        },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -941,6 +1288,17 @@ private fun HubApp(refresh: Int) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .graphicsLayer {
+                                    val current = immersion
+                                    if (current != null) {
+                                        applyFlight(
+                                            current.chrome[1],
+                                            immersionProgress.value,
+                                            current.returning, tapped = false,
+                                            camera = rootSize.width * 2.19f
+                                        )
+                                    }
+                                }
                                 .clip(RoundedCornerShape(18.dp))
                                 .background(palette.menuBg)
                                 .border(1.dp, palette.menuLine, RoundedCornerShape(18.dp))
@@ -975,7 +1333,17 @@ private fun HubApp(refresh: Int) {
 
                     Spacer(Modifier.height(24.dp))
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().graphicsLayer {
+                            val current = immersion
+                            if (current != null) {
+                                applyFlight(
+                                    current.chrome[if (usageGranted) 2 else 1],
+                                    immersionProgress.value,
+                                    current.returning, tapped = false,
+                                    camera = rootSize.width * 2.19f
+                                )
+                            }
+                        },
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -1018,7 +1386,7 @@ private fun HubApp(refresh: Int) {
                                     selected = game.pkg in selected,
                                     selecting = selecting,
                                     dragging = dragging,
-                                    modifier = if (dragging) {
+                                    modifier = (if (dragging) {
                                         Modifier
                                             .zIndex(2f)
                                             .graphicsLayer {
@@ -1027,7 +1395,11 @@ private fun HubApp(refresh: Int) {
                                             }
                                     } else {
                                         Modifier.animateItem(placementSpec = tween(200))
+                                    }).graphicsLayer {
+                                        alpha = if (immersion == null) 1f
+                                            else 1f - overlayAlpha
                                     },
+                                    onPositioned = { cellRects[game.pkg] = it },
                                     onClick = {
                                         if (selecting) {
                                             selected = if (game.pkg in selected) {
@@ -1101,7 +1473,20 @@ private fun HubApp(refresh: Int) {
                             }
                             item(span = { GridItemSpan(maxLineSpan) }) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth().navigationBarsPadding()
+                                    modifier = Modifier.fillMaxWidth()
+                                        .graphicsLayer {
+                                            val current = immersion
+                                            if (current != null) {
+                                                applyFlight(
+                                                    current.brand,
+                                                    immersionProgress.value,
+                                                    current.returning,
+                                                    tapped = false,
+                                                    camera = rootSize.width * 2.19f
+                                                )
+                                            }
+                                        }
+                                        .navigationBarsPadding()
                                         .padding(top = 10.dp, bottom = 8.dp),
                                     horizontalArrangement = Arrangement.Center
                                 ) {
@@ -1153,6 +1538,112 @@ private fun HubApp(refresh: Int) {
                                         fontSize = 20.sp,
                                         letterSpacing = (-0.7).sp,
                                         fontFamily = EmeryFont
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Icones voando do efeito, por cima da tela e do veu, nas
+                // posicoes reais das celulas. Sem tela de transicao: no
+                // fim do avanco o jogo abre direto.
+                val currentImmersion = immersion
+                if (currentImmersion != null && rootSize.width > 0) {
+                    Box(
+                        Modifier.fillMaxSize()
+                            .graphicsLayer {
+                                val zoom = screenZoom(
+                                    immersionProgress.value,
+                                    currentImmersion.returning
+                                )
+                                scaleX = zoom
+                                scaleY = zoom
+                                alpha = overlayAlpha
+                                transformOrigin = TransformOrigin(
+                                    currentImmersion.tappedCenter.x / rootSize.width,
+                                    currentImmersion.tappedCenter.y / rootSize.height
+                                )
+                            }
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent().changes
+                                            .forEach { it.consume() }
+                                    }
+                                }
+                            }
+                    ) {
+                        currentImmersion.cells.forEach { cell ->
+                            Box(
+                                Modifier
+                                    .offset {
+                                        IntOffset(
+                                            cell.rect.left.roundToInt(),
+                                            cell.rect.top.roundToInt()
+                                        )
+                                    }
+                                    .width(with(density) { cell.rect.width.toDp() })
+                                    .zIndex(if (cell.tapped) 4f else 1f)
+                                    .graphicsLayer {
+                                        applyFlight(
+                                            cell.flight,
+                                            immersionProgress.value,
+                                            currentImmersion.returning,
+                                            tapped = cell.tapped,
+                                            camera = rootSize.width * 2.19f
+                                        )
+                                    }
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Box(
+                                        Modifier.fillMaxWidth().aspectRatio(1f)
+                                    ) {
+                                        val icon = rememberIcon(cell.game)
+                                        if (icon == null) {
+                                            Box(
+                                                Modifier.fillMaxSize()
+                                                    .clip(RoundedCornerShape(22.dp))
+                                                    .background(palette.press)
+                                            )
+                                        } else {
+                                            Image(
+                                                icon,
+                                                contentDescription = cell.game.name,
+                                                contentScale = ContentScale.Crop,
+                                                filterQuality = FilterQuality.High,
+                                                modifier = Modifier.fillMaxSize()
+                                                    .clip(RoundedCornerShape(22.dp))
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (cell.game.pkg in pinned) {
+                                            Box(
+                                                Modifier.size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Blue)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                        }
+                                        Text(
+                                            cell.game.name, color = palette.text,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight(550),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        formatLastPlayed(cell.game.lastPlayed),
+                                        color = palette.muted, fontSize = 12.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -1529,6 +2020,7 @@ private fun GameCell(
     selecting: Boolean,
     dragging: Boolean,
     modifier: Modifier = Modifier,
+    onPositioned: (Rect) -> Unit = {},
     onClick: () -> Unit,
     onLongClick: (Rect?) -> Unit,
     onDragStart: () -> Unit,
@@ -1559,7 +2051,15 @@ private fun GameCell(
     }
     Column(
         modifier = modifier
-            .onGloballyPositioned { cellCoords = it }
+            .onGloballyPositioned {
+                cellCoords = it
+                onPositioned(
+                    Rect(
+                        it.positionInRoot(),
+                        Size(it.size.width.toFloat(), it.size.height.toFloat())
+                    )
+                )
+            }
             .pointerInput(game.pkg) {
             // Um gesto so para tocar, segurar e arrastar: toque curto abre,
             // segurar abre a janela na hora e soltar sem arrastar mantem
