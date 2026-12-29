@@ -126,7 +126,10 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.googlefonts.Font
+import androidx.compose.ui.text.googlefonts.GoogleFont
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -623,6 +626,24 @@ private val Blue = Color(0xFF3B82F6)
 // Azul da identidade emery., o mesmo do ry no logo.
 private val EmeryBlue = Color(0xFF0066FF)
 
+// Manrope, a tipografia da identidade visual, a mesma do e. music,
+// baixada uma vez pelo Google Fonts.
+private val ManropeProvider = GoogleFont.Provider(
+    providerAuthority = "com.google.android.gms.fonts",
+    providerPackage = "com.google.android.gms",
+    certificates = R.array.com_google_android_gms_fonts_certs
+)
+private val Manrope = GoogleFont("Manrope")
+private val EmeryFont = FontFamily(
+    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.ExtraLight),
+    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.Light),
+    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.Normal),
+    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.Medium),
+    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.SemiBold),
+    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.Bold),
+    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.ExtraBold)
+)
+
 // ---------------------------------------------------------------- tela
 
 @Composable
@@ -890,11 +911,17 @@ private fun HubApp(refresh: Int) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("e", color = palette.text, fontSize = 34.sp, fontWeight = FontWeight(650))
-                            Text(".", color = Blue, fontSize = 34.sp, fontWeight = FontWeight(650))
-                            Text(" hub", color = palette.text, fontSize = 34.sp, fontWeight = FontWeight(650))
-                        }
+                        // Cabecalho igual ao do e. music: e na cor do
+                        // texto com o ponto azul da identidade, hub
+                        // apagado e leve, na Manrope.
+                        Text(
+                            buildAnnotatedString {
+                                withStyle(SpanStyle(color = palette.text, fontWeight = FontWeight.Medium)) { append("e") }
+                                withStyle(SpanStyle(color = EmeryBlue, fontWeight = FontWeight.Medium)) { append(".") }
+                                withStyle(SpanStyle(color = palette.muted, fontWeight = FontWeight.Light, fontSize = 21.sp)) { append(" hub") }
+                            },
+                            fontSize = 26.sp, lineHeight = 32.sp, letterSpacing = (-0.91).sp, fontFamily = EmeryFont
+                        )
                         Box(
                             modifier = Modifier
                                 .size(44.dp)
@@ -1104,7 +1131,8 @@ private fun HubApp(refresh: Int) {
                                             ) { append(".") }
                                         },
                                         fontSize = 20.sp,
-                                        letterSpacing = (-0.7).sp
+                                        letterSpacing = (-0.7).sp,
+                                        fontFamily = EmeryFont
                                     )
                                 }
                             }

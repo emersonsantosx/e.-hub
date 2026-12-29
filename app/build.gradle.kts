@@ -12,8 +12,8 @@ android {
         applicationId = "com.emery.hub"
         minSdk = 26
         targetSdk = 35
-        versionCode = 107
-        versionName = "0.1.7"
+        versionCode = 108
+        versionName = "0.1.8"
     }
 
     buildTypes {
@@ -59,4 +59,5 @@ dependencies {
     implementation("androidx.compose.animation:animation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.compose.ui:ui-text-google-fonts")
 }
