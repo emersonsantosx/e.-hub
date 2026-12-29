@@ -7,7 +7,11 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.drawable.AdaptiveIconDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Process
@@ -110,11 +114,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : ComponentActivity() {
     private var refresh by mutableIntStateOf(0)
@@ -136,9 +146,9 @@ class MainActivity : ComponentActivity() {
 private data class Game(
     val pkg: String,
     val name: String,
-    val icon: ImageBitmap?,
     val lastPlayed: Long,
     val installedAt: Long,
+    val updatedAt: Long,
     val isGameCategory: Boolean
 )
 
@@ -199,7 +209,8 @@ private fun lastUsedByPackage(context: Context): Map<String, Long> {
     val end = System.currentTimeMillis()
     val begin = end - 365L * 24 * 60 * 60 * 1000
     return try {
-        manager.queryUsageStats(UsageStatsManager.INTERVAL_BEST, begin, end)
+        // Balde anual: poucos registros e o lastTimeUsed continua exato.
+        manager.queryUsageStats(UsageStatsManager.INTERVAL_YEARLY, begin, end)
             .groupBy { it.packageName }
             .mapValues { (_, stats) -> stats.maxOf { it.lastTimeUsed } }
     } catch (e: Exception) {
@@ -207,44 +218,147 @@ private fun lastUsedByPackage(context: Context): Map<String, Long> {
     }
 }
 
-private fun iconBitmap(context: Context, appInfo: ApplicationInfo): ImageBitmap? = try {
-    val drawable = appInfo.loadIcon(context.packageManager)
-    // Celula da grade passa de 290 px fisicos no S21 FE; 384 mantem nitidez.
-    val size = 384
+// Icones padronizados como no Game Hub da Samsung: as duas camadas do icone
+// adaptativo (fundo e frente) recortadas no mesmo quadrado arredondado.
+// O icone adaptativo tem 108 de area total e 72 visiveis; desenhar as camadas
+// em 108/72 do tamanho e recortar o centro reproduz o recorte do sistema.
+private fun renderIcon(drawable: android.graphics.drawable.Drawable): Bitmap {
+    val size = 320
     val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
-    drawable.setBounds(0, 0, size, size)
-    drawable.draw(canvas)
-    bitmap.asImageBitmap()
-} catch (e: Exception) {
-    null
+    val radius = size * 0.195f
+    canvas.clipPath(Path().apply {
+        addRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), radius, radius, Path.Direction.CW)
+    })
+    if (drawable is AdaptiveIconDrawable) {
+        val layer = size * 108 / 72
+        val offset = (size - layer) / 2
+        val background = drawable.background
+        if (background != null) {
+            background.setBounds(offset, offset, offset + layer, offset + layer)
+            background.draw(canvas)
+        } else {
+            canvas.drawColor(android.graphics.Color.WHITE)
+        }
+        drawable.foreground?.let { foreground ->
+            foreground.setBounds(offset, offset, offset + layer, offset + layer)
+            foreground.draw(canvas)
+        }
+    } else {
+        // Jogo antigo, sem icone adaptativo: icone centrado sobre branco,
+        // como a Samsung faz com icones legados.
+        canvas.drawColor(android.graphics.Color.WHITE)
+        val inset = (size * 0.14f).toInt()
+        drawable.setBounds(inset, inset, size - inset, size - inset)
+        drawable.draw(canvas)
+    }
+    return bitmap
 }
 
-private fun loadApps(context: Context, prefs: Prefs): List<Game> {
+// Cache de icones na memoria e no disco: depois da primeira abertura, os
+// icones vem do cache e a grade aparece na hora. A chave leva a data de
+// atualizacao do jogo, entao icone novo de uma atualizacao substitui o velho.
+private object IconCache {
+    val memory = ConcurrentHashMap<String, ImageBitmap>()
+    val locks = ConcurrentHashMap<String, Any>()
+    fun key(game: Game) = "${game.pkg}-${game.updatedAt}"
+}
+
+private fun loadIcon(context: Context, game: Game): ImageBitmap? {
+    val key = IconCache.key(game)
+    IconCache.memory[key]?.let { return it }
+    val lock = IconCache.locks.getOrPut(key) { Any() }
+    synchronized(lock) {
+        IconCache.memory[key]?.let { return it }
+        val dir = File(context.cacheDir, "icons")
+        val file = File(dir, "$key.png")
+        try {
+            if (file.exists()) {
+                BitmapFactory.decodeFile(file.absolutePath)?.let { cached ->
+                    val image = cached.asImageBitmap()
+                    IconCache.memory[key] = image
+                    return image
+                }
+            }
+            val drawable = context.packageManager.getApplicationIcon(game.pkg)
+            val bitmap = renderIcon(drawable)
+            try {
+                dir.mkdirs()
+                FileOutputStream(file).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            } catch (e: Exception) {
+                // Sem cache no disco o icone continua valendo nesta sessao.
+            }
+            val image = bitmap.asImageBitmap()
+            IconCache.memory[key] = image
+            return image
+        } catch (e: Exception) {
+            return null
+        }
+    }
+}
+
+private fun pruneIconCache(context: Context, games: List<Game>) {
+    try {
+        val keep = games.map { "${IconCache.key(it)}.png" }.toSet()
+        File(context.cacheDir, "icons").listFiles()?.forEach { file ->
+            if (file.name !in keep) file.delete()
+        }
+    } catch (e: Exception) {
+        // Limpeza do cache nunca pode derrubar o app.
+    }
+}
+
+@Composable
+private fun rememberIcon(game: Game): ImageBitmap? {
+    val context = LocalContext.current
+    var icon by remember(game.pkg, game.updatedAt) {
+        mutableStateOf(IconCache.memory[IconCache.key(game)])
+    }
+    LaunchedEffect(game.pkg, game.updatedAt) {
+        if (icon == null) {
+            icon = withContext(Dispatchers.IO) { loadIcon(context, game) }
+        }
+    }
+    return icon
+}
+
+// So os dados dos aplicativos, sem icone: a grade aparece assim que isto
+// termina, e cada icone entra pelo cache em paralelo. Antes, o icone de
+// todos os aplicativos do aparelho era desenhado um por um antes de a
+// tela mostrar qualquer jogo, e era isso que demorava.
+private suspend fun loadApps(context: Context, prefs: Prefs): List<Game> = coroutineScope {
     val pm = context.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-    val usage = lastUsedByPackage(context)
+    val usageDeferred = async(Dispatchers.IO) { lastUsedByPackage(context) }
     val seen = mutableSetOf<String>()
-    val games = mutableListOf<Game>()
-    for (resolve in pm.queryIntentActivities(intent, 0)) {
-        val appInfo = resolve.activityInfo.applicationInfo
-        val pkg = appInfo.packageName
-        if (pkg == context.packageName || !seen.add(pkg)) continue
-        val installedAt = try {
-            pm.getPackageInfo(pkg, 0).firstInstallTime
-        } catch (e: Exception) {
-            0L
-        }
-        games += Game(
-            pkg = pkg,
-            name = resolve.loadLabel(pm).toString().ifBlank { pkg },
-            icon = iconBitmap(context, appInfo),
-            lastPlayed = maxOf(usage[pkg] ?: 0L, prefs.openedAt(pkg)),
-            installedAt = installedAt,
-            isGameCategory = appInfo.category == ApplicationInfo.CATEGORY_GAME
-        )
+    val resolves = pm.queryIntentActivities(intent, 0).filter { resolve ->
+        val pkg = resolve.activityInfo.applicationInfo.packageName
+        pkg != context.packageName && seen.add(pkg)
     }
-    return games
+    val usage = usageDeferred.await()
+    resolves.chunked(24).map { chunk ->
+        async(Dispatchers.IO) {
+            chunk.map { resolve ->
+                val appInfo = resolve.activityInfo.applicationInfo
+                val pkg = appInfo.packageName
+                val packageInfo = try {
+                    pm.getPackageInfo(pkg, 0)
+                } catch (e: Exception) {
+                    null
+                }
+                Game(
+                    pkg = pkg,
+                    name = resolve.loadLabel(pm).toString().ifBlank { pkg },
+                    lastPlayed = maxOf(usage[pkg] ?: 0L, prefs.openedAt(pkg)),
+                    installedAt = packageInfo?.firstInstallTime ?: 0L,
+                    updatedAt = packageInfo?.lastUpdateTime ?: 0L,
+                    isGameCategory = appInfo.category == ApplicationInfo.CATEGORY_GAME
+                )
+            }
+        }
+    }.awaitAll().flatten()
 }
 
 private fun formatLastPlayed(time: Long): String {
@@ -360,7 +474,20 @@ private fun HubApp(refresh: Int) {
         )
     LaunchedEffect(apps) {
         val currentApps = apps
-        if (currentApps != null) selected = selected.intersect(currentApps.map { it.pkg }.toSet())
+        if (currentApps != null) {
+            selected = selected.intersect(currentApps.map { it.pkg }.toSet())
+            withContext(Dispatchers.IO) { pruneIconCache(context, currentApps) }
+        }
+    }
+    val shownKeys = shown.map { IconCache.key(it) }
+    LaunchedEffect(shownKeys) {
+        if (shown.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                shown.chunked(12).map { chunk ->
+                    async { chunk.forEach { loadIcon(context, it) } }
+                }.awaitAll()
+            }
+        }
     }
     val shownPkgs = shown.map { it.pkg }.toSet()
     val candidates = all
@@ -791,17 +918,17 @@ private fun GameCell(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                if (game.icon != null) {
+                val icon = rememberIcon(game)
+                Box(
+                    Modifier.fillMaxSize().clip(RoundedCornerShape(22.dp))
+                        .background(palette.menuBg)
+                )
+                if (icon != null) {
                     Image(
-                        game.icon, contentDescription = game.name,
+                        icon, contentDescription = game.name,
                         contentScale = ContentScale.Crop,
                         filterQuality = FilterQuality.High,
                         modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Text(
-                        game.name.take(1).uppercase(), color = palette.muted,
-                        fontSize = 34.sp, fontWeight = FontWeight(650)
                     )
                 }
             }
@@ -1107,17 +1234,17 @@ private fun AddGamesScreen(
                             modifier = Modifier.size(52.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (game.icon != null) {
+                            val icon = rememberIcon(game)
+                            Box(
+                                Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp))
+                                    .background(palette.menuBg)
+                            )
+                            if (icon != null) {
                                 Image(
-                                    game.icon, contentDescription = game.name,
+                                    icon, contentDescription = game.name,
                                     contentScale = ContentScale.Crop,
                                     filterQuality = FilterQuality.High,
                                     modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                Text(
-                                    game.name.take(1).uppercase(), color = palette.muted,
-                                    fontSize = 20.sp, fontWeight = FontWeight(650)
                                 )
                             }
                         }
