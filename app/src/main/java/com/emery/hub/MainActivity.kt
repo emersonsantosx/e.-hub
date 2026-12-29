@@ -626,22 +626,22 @@ private val Blue = Color(0xFF3B82F6)
 // Azul da identidade emery., o mesmo do ry no logo.
 private val EmeryBlue = Color(0xFF0066FF)
 
-// Manrope, a tipografia da identidade visual, a mesma do e. music,
+// Inter Tight, a tipografia da identidade visual emery.,
 // baixada uma vez pelo Google Fonts.
-private val ManropeProvider = GoogleFont.Provider(
+private val FontProvider = GoogleFont.Provider(
     providerAuthority = "com.google.android.gms.fonts",
     providerPackage = "com.google.android.gms",
     certificates = R.array.com_google_android_gms_fonts_certs
 )
-private val Manrope = GoogleFont("Manrope")
+private val InterTight = GoogleFont("Inter Tight")
 private val EmeryFont = FontFamily(
-    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.ExtraLight),
-    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.Light),
-    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.Normal),
-    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.Medium),
-    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.SemiBold),
-    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.Bold),
-    Font(googleFont = Manrope, fontProvider = ManropeProvider, weight = FontWeight.ExtraBold)
+    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.ExtraLight),
+    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.Light),
+    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.Normal),
+    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.Medium),
+    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.SemiBold),
+    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.Bold),
+    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.ExtraBold)
 )
 
 // ---------------------------------------------------------------- tela
@@ -913,7 +913,7 @@ private fun HubApp(refresh: Int) {
                     ) {
                         // Cabecalho igual ao do e. music: e na cor do
                         // texto com o ponto azul da identidade, hub
-                        // apagado e leve, na Manrope.
+                        // apagado e leve, na Inter Tight da identidade.
                         Text(
                             buildAnnotatedString {
                                 withStyle(SpanStyle(color = palette.text, fontWeight = FontWeight.Medium)) { append("e") }
