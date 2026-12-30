@@ -3,6 +3,7 @@ package com.emery.hub
 import android.app.ActivityOptions
 import android.app.AppOpsManager
 import android.app.usage.UsageStatsManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -19,6 +20,7 @@ import android.os.Bundle
 import android.os.Process
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -158,6 +160,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
@@ -202,8 +205,22 @@ private data class Game(
     val lastPlayed: Long,
     val installedAt: Long,
     val updatedAt: Long,
-    val isGameCategory: Boolean
+    val isGameCategory: Boolean,
+    // Atividade de launcher resolvida: nome, icone e destino de abertura
+    // vem dela, para nao mostrar um nome e abrir outra entrada do pacote.
+    val component: String,
+    val iconRes: Int,
+    val isSystem: Boolean,
+    // Nome sem acento e em minusculas, calculado uma vez na carga:
+    // ordenacao alfabetica e busca nao chamam lowercase a cada comparacao
+    // e acento nao joga o jogo para depois do Z.
+    val nameNorm: String
 )
+
+private fun normalizeName(name: String): String =
+    Normalizer.normalize(name, Normalizer.Form.NFD)
+        .replace(Regex("\\p{Mn}+"), "")
+        .lowercase(Locale("pt", "BR"))
 
 private enum class SortMode { ALPHA, PLAYED, INSTALLED, MANUAL }
 
@@ -248,6 +265,39 @@ private class Prefs(context: Context) {
     fun saveManualOrder(v: List<String>) =
         sp.edit().putString("manualOrder", v.distinct().joinToString(",")).apply()
 
+    // Jogo desinstalado nao guarda estado para sempre: sem esta limpeza,
+    // reinstalar meses depois ressuscitava removido, fixado, posicao
+    // manual e ultima abertura antigos, e as chaves opened: cresciam
+    // sem limite. So limpa com a lista carregada de verdade.
+    fun pruneMissing(installed: Set<String>) {
+        if (installed.isEmpty()) return
+        val editor = sp.edit()
+        var changed = false
+        for (key in listOf("pinned", "hidden", "added")) {
+            val current = set(key)
+            val kept = current.intersect(installed)
+            if (kept.size != current.size) {
+                editor.putStringSet(key, kept)
+                changed = true
+            }
+        }
+        val order = manualOrder
+        val keptOrder = order.filter { it in installed }
+        if (keptOrder.size != order.size) {
+            editor.putString("manualOrder", keptOrder.joinToString(","))
+            changed = true
+        }
+        for (key in sp.all.keys) {
+            if (key.startsWith("opened:") &&
+                key.removePrefix("opened:") !in installed
+            ) {
+                editor.remove(key)
+                changed = true
+            }
+        }
+        if (changed) editor.apply()
+    }
+
     fun openedAt(pkg: String): Long = sp.getLong("opened:$pkg", 0L)
     fun recordOpened(pkg: String) =
         sp.edit().putLong("opened:$pkg", System.currentTimeMillis()).apply()
@@ -272,7 +322,7 @@ private fun lastUsedByPackage(context: Context): Map<String, Long> {
     if (!hasUsageAccess(context)) return emptyMap()
     val manager = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
     val end = System.currentTimeMillis()
-    val begin = end - 365L * 24 * 60 * 60 * 1000
+    val begin = end - 3L * 365 * 24 * 60 * 60 * 1000
     return try {
         // Balde anual: poucos registros e o lastTimeUsed continua exato.
         manager.queryUsageStats(UsageStatsManager.INTERVAL_YEARLY, begin, end)
@@ -365,9 +415,9 @@ private fun contentBounds(bitmap: Bitmap): android.graphics.Rect? {
                 if (y < top) top = y
                 if (y > bottom) bottom = y
             }
-            x += 2
+            x += 1
         }
-        y += 2
+        y += 1
     }
     if (right < 0) return null
     return android.graphics.Rect(
@@ -461,12 +511,18 @@ private fun renderIcon(drawable: android.graphics.drawable.Drawable): Bitmap {
 // icones vem do cache e a grade aparece na hora. A chave leva a data de
 // atualizacao do jogo, entao icone novo de uma atualizacao substitui o velho.
 private object IconCache {
-    val memory = ConcurrentHashMap<String, ImageBitmap>()
+    // Teto de memoria: cada icone de 384 px ocupa cerca de 0,56 MiB, e
+    // sem limite os 57 jogos mais os candidatos de Adicionar jogos
+    // passavam de 100 MiB residentes. 24 MiB guardam a grade inteira e
+    // o resto volta do disco quando precisar.
+    val memory = object : LruCache<String, ImageBitmap>(24 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            value.width * value.height * 4 / 1024
+    }
     val locks = ConcurrentHashMap<String, Any>()
-    // v4: icones pedidos na maior densidade que o jogo entrega; o cache
-    // antigo, desenhado da arte pequena da densidade da tela e ampliado
-    // para a celula, e descartado e redesenhado.
-    fun key(game: Game) = "v4-${game.pkg}-${game.updatedAt}"
+    // v5: icone da atividade de launcher, nao so do aplicativo; a chave
+    // leva o recurso para troca de icone por alias nao ficar velha.
+    fun key(game: Game) = "v5-${game.pkg}-${game.updatedAt}-${game.iconRes}"
 }
 
 // A arte do icone na maior densidade que o jogo entrega, e nao na
@@ -483,30 +539,31 @@ private object IconCache {
 // recurso de icone ou qualquer falha cai para o caminho antigo.
 private fun loadIconDrawable(
     context: Context,
-    pkg: String
+    game: Game
 ): android.graphics.drawable.Drawable {
     val pm = context.packageManager
     try {
-        val appInfo = pm.getApplicationInfo(pkg, 0)
-        if (appInfo.icon != 0) {
+        val appInfo = pm.getApplicationInfo(game.pkg, 0)
+        val iconRes = if (game.iconRes != 0) game.iconRes else appInfo.icon
+        if (iconRes != 0) {
             pm.getResourcesForApplication(appInfo)
                 .getDrawableForDensity(
-                    appInfo.icon, DisplayMetrics.DENSITY_XXXHIGH, null
+                    iconRes, DisplayMetrics.DENSITY_XXXHIGH, null
                 )
                 ?.let { return it }
         }
     } catch (e: Exception) {
         // Cai para o icone na densidade da tela, como antes.
     }
-    return pm.getApplicationIcon(pkg)
+    return pm.getApplicationIcon(game.pkg)
 }
 
 private fun loadIcon(context: Context, game: Game): ImageBitmap? {
     val key = IconCache.key(game)
-    IconCache.memory[key]?.let { return it }
+    IconCache.memory.get(key)?.let { return it }
     val lock = IconCache.locks.getOrPut(key) { Any() }
     synchronized(lock) {
-        IconCache.memory[key]?.let { return it }
+        IconCache.memory.get(key)?.let { return it }
         val dir = File(context.cacheDir, "icons")
         val file = File(dir, "$key.png")
         try {
@@ -517,25 +574,33 @@ private fun loadIcon(context: Context, game: Game): ImageBitmap? {
                 }
                 BitmapFactory.decodeFile(file.absolutePath, options)?.let { cached ->
                     val image = cached.asImageBitmap()
-                    IconCache.memory[key] = image
+                    IconCache.memory.put(key, image)
                     return image
                 }
             }
-            val drawable = loadIconDrawable(context, game.pkg)
+            val drawable = loadIconDrawable(context, game)
             val bitmap = renderIcon(drawable)
             try {
                 dir.mkdirs()
-                FileOutputStream(file).use { out ->
+                // Escrita atomica: morrer no meio nao deixa PNG parcial
+                // no lugar do icone bom.
+                val tmp = File(dir, "$key.png.tmp")
+                FileOutputStream(tmp).use { out ->
                     bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                 }
+                if (!tmp.renameTo(file)) tmp.delete()
             } catch (e: Exception) {
                 // Sem cache no disco o icone continua valendo nesta sessao.
             }
             val image = bitmap.asImageBitmap()
-            IconCache.memory[key] = image
+            IconCache.memory.put(key, image)
             return image
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // Nem falta de memoria ao desenhar pode derrubar o hub:
+            // o jogo fica com o espaco reservado e a inicial do nome.
             return null
+        } finally {
+            IconCache.locks.remove(key, lock)
         }
     }
 }
@@ -555,7 +620,7 @@ private fun pruneIconCache(context: Context, games: List<Game>) {
 private fun rememberIcon(game: Game): ImageBitmap? {
     val context = LocalContext.current
     var icon by remember(game.pkg, game.updatedAt) {
-        mutableStateOf(IconCache.memory[IconCache.key(game)])
+        mutableStateOf(IconCache.memory.get(IconCache.key(game)))
     }
     LaunchedEffect(game.pkg, game.updatedAt) {
         if (icon == null) {
@@ -581,29 +646,50 @@ private suspend fun loadApps(context: Context, prefs: Prefs): List<Game> = corou
     val usage = usageDeferred.await()
     resolves.chunked(24).map { chunk ->
         async(Dispatchers.IO) {
-            chunk.map { resolve ->
-                val appInfo = resolve.activityInfo.applicationInfo
-                val pkg = appInfo.packageName
-                val packageInfo = try {
-                    pm.getPackageInfo(pkg, 0)
+            chunk.mapNotNull { resolve ->
+                // Um aplicativo problematico nao derruba a lista inteira.
+                try {
+                    val appInfo = resolve.activityInfo.applicationInfo
+                    val pkg = appInfo.packageName
+                    val packageInfo = try {
+                        pm.getPackageInfo(pkg, 0)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    val name = resolve.loadLabel(pm).toString().ifBlank { pkg }
+                    Game(
+                        pkg = pkg,
+                        name = name,
+                        // Carimbo no futuro, relogio adiantado e depois
+                        // corrigido, nao congela o jogo no topo.
+                        lastPlayed = minOf(
+                            maxOf(usage[pkg] ?: 0L, prefs.openedAt(pkg)),
+                            System.currentTimeMillis()
+                        ),
+                        installedAt = packageInfo?.firstInstallTime ?: 0L,
+                        updatedAt = packageInfo?.lastUpdateTime ?: 0L,
+                        // Jogo antigo declara isGame sem appCategory:
+                        // os dois sinais valem como jogo.
+                        isGameCategory = appInfo.category ==
+                            ApplicationInfo.CATEGORY_GAME ||
+                            (appInfo.flags and ApplicationInfo.FLAG_IS_GAME) != 0,
+                        component = resolve.activityInfo.name,
+                        iconRes = resolve.activityInfo.iconResource,
+                        isSystem = (appInfo.flags and
+                            ApplicationInfo.FLAG_SYSTEM) != 0,
+                        nameNorm = normalizeName(name)
+                    )
                 } catch (e: Exception) {
                     null
                 }
-                Game(
-                    pkg = pkg,
-                    name = resolve.loadLabel(pm).toString().ifBlank { pkg },
-                    lastPlayed = maxOf(usage[pkg] ?: 0L, prefs.openedAt(pkg)),
-                    installedAt = packageInfo?.firstInstallTime ?: 0L,
-                    updatedAt = packageInfo?.lastUpdateTime ?: 0L,
-                    isGameCategory = appInfo.category == ApplicationInfo.CATEGORY_GAME
-                )
             }
         }
     }.awaitAll().flatten()
 }
 
-private fun formatLastPlayed(time: Long): String {
-    if (time <= 0L) return "Ainda não jogado"
+private fun formatLastPlayed(time: Long, usageGranted: Boolean = true): String {
+    // Sem acesso ao uso, zero quer dizer nao sei, nao nunca jogado.
+    if (time <= 0L) return if (usageGranted) "Ainda não jogado" else "Sem registro"
     val now = Calendar.getInstance()
     val then = Calendar.getInstance().apply { timeInMillis = time }
     fun dayStart(c: Calendar) = Calendar.getInstance().apply {
@@ -993,8 +1079,16 @@ private fun HubApp(refresh: Int) {
     // reordenacao entao acontece com a grade parada, deslizando pelo
     // animateItem, sem salto seco.
     var appsRefresh by remember { mutableIntStateOf(refresh) }
-    val apps by produceState<List<Game>?>(null, appsRefresh) {
-        value = withContext(Dispatchers.IO) { loadApps(context, prefs) }
+    var loadFailed by remember { mutableStateOf(false) }
+    var loadTick by remember { mutableIntStateOf(0) }
+    val apps by produceState<List<Game>?>(null, appsRefresh, loadTick) {
+        try {
+            value = withContext(Dispatchers.IO) { loadApps(context, prefs) }
+            loadFailed = false
+        } catch (e: Exception) {
+            // Falha da consulta nao vira tela de procurando para sempre.
+            if (value == null) loadFailed = true
+        }
     }
     val usageGranted = remember(refresh) { hasUsageAccess(context) }
 
@@ -1133,7 +1227,7 @@ private fun HubApp(refresh: Int) {
         .sortedWith(
             compareByDescending<Game> { it.pkg in pinned }.thenComparator { a, b ->
                 when (sort) {
-                    SortMode.ALPHA -> a.name.lowercase().compareTo(b.name.lowercase())
+                    SortMode.ALPHA -> a.nameNorm.compareTo(b.nameNorm)
                     SortMode.PLAYED -> b.lastPlayed.compareTo(a.lastPlayed)
                     SortMode.INSTALLED -> b.installedAt.compareTo(a.installedAt)
                     SortMode.MANUAL -> {
@@ -1143,7 +1237,7 @@ private fun HubApp(refresh: Int) {
                             ?: b.lastPlayed.compareTo(a.lastPlayed)
                     }
                 }.takeIf { it != 0 }
-                    ?: a.name.lowercase().compareTo(b.name.lowercase())
+                    ?: a.nameNorm.compareTo(b.nameNorm)
             }
         )
     }
@@ -1237,23 +1331,36 @@ private fun HubApp(refresh: Int) {
         val currentApps = apps
         if (currentApps != null) {
             selected = selected.intersect(currentApps.map { it.pkg }.toSet())
-            withContext(Dispatchers.IO) { pruneIconCache(context, currentApps) }
+            withContext(Dispatchers.IO) {
+                prefs.pruneMissing(currentApps.map { it.pkg }.toSet())
+            }
         }
     }
-    val shownKeys = shown.map { IconCache.key(it) }
+    // Disco guarda so icone de jogo mostrado; candidato de Adicionar
+    // jogos nao fica gravado para sempre.
+    val shownKeys = remember(shown) { shown.map { IconCache.key(it) } }
     LaunchedEffect(shownKeys) {
         if (shown.isNotEmpty()) {
             withContext(Dispatchers.IO) {
-                shown.chunked(12).map { chunk ->
+                pruneIconCache(context, shown)
+                // Pre-carrega a primeira tela e uma margem; o resto a
+                // celula pede ao aparecer, sem disputar com os visiveis.
+                shown.take(18).chunked(6).map { chunk ->
                     async { chunk.forEach { loadIcon(context, it) } }
                 }.awaitAll()
             }
         }
     }
-    val shownPkgs = shown.map { it.pkg }.toSet()
-    val candidates = all
-        .filter { it.pkg !in shownPkgs }
-        .sortedBy { it.name.lowercase() }
+    val candidates = remember(all, shown, hidden) {
+        val shownPkgs = shown.map { it.pkg }.toSet()
+        all.filter { it.pkg !in shownPkgs }
+            // Removidos primeiro: e quem o dono procura para trazer de
+            // volta, nao pode ficar enterrado entre centenas de apps.
+            .sortedWith(
+                compareByDescending<Game> { it.pkg in hidden }
+                    .thenBy { it.nameNorm }
+            )
+    }
 
     fun launchUninstall(pkg: String): Boolean = try {
         context.startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")))
@@ -1316,11 +1423,15 @@ private fun HubApp(refresh: Int) {
 
     fun launch(game: Game) {
         if (immersion != null) return
-        val intent = context.packageManager.getLaunchIntentForPackage(game.pkg)
-        if (intent == null) {
-            showPill("Não deu para abrir ${game.name}")
-            return
-        }
+        // Abre a mesma entrada que deu nome e icone ao jogo, nao outra
+        // atividade de launcher que o sistema escolheria pelo pacote.
+        val intent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setComponent(ComponentName(game.pkg, game.component))
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            )
         // Sem a animacao de abertura do Android por cima do efeito.
         intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
         val options = ActivityOptions.makeCustomAnimation(context, 0, 0).toBundle()
@@ -1421,10 +1532,9 @@ private fun HubApp(refresh: Int) {
         pill = null
         overlayAlpha = 1f
         immersionReturning = false
-        // Registrar a abertura e armar a espera antes do efeito: no
-        // quadro final sobra so o startActivity, sem trabalho extra na
-        // thread principal competindo com a troca de janela.
-        prefs.recordOpened(game.pkg)
+        // Armar a espera antes do efeito: no quadro final sobra so o
+        // startActivity. O registro da abertura vai depois dele dar
+        // certo, para jogo que falhou nao virar jogado hoje.
         immersionAwaiting = true
         immersionAwaitingRefresh = refresh
         val chromeFlights = listOf(
@@ -1454,6 +1564,7 @@ private fun HubApp(refresh: Int) {
             withFrameMillis { }
             try {
                 context.startActivity(intent, options)
+                prefs.recordOpened(game.pkg)
                 // Seguranca: se o jogo nao chegou a abrir e o e. hub
                 // continuou na frente, converge de volta em vez de ficar
                 // preso no fundo escuro.
@@ -1631,11 +1742,38 @@ private fun HubApp(refresh: Int) {
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text("Meus jogos", color = palette.text, fontSize = 18.sp, fontWeight = FontWeight(600))
-                        Text("${shown.size}", color = palette.faint, fontSize = 14.sp)
+                        if (apps != null) {
+                            Text("${shown.size}", color = palette.faint, fontSize = 14.sp)
+                        }
                     }
                     Spacer(Modifier.height(22.dp))
 
-                    if (apps == null) {
+                    if (apps == null && loadFailed) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 60.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                "Não deu para procurar os jogos.",
+                                color = palette.text, fontSize = 16.sp,
+                                fontWeight = FontWeight(550)
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(palette.menuBg)
+                                    .border(1.dp, palette.menuLine, RoundedCornerShape(999.dp))
+                                    .clickable { loadTick++ }
+                                    .padding(horizontal = 20.dp, vertical = 11.dp)
+                            ) {
+                                Text(
+                                    "Tentar de novo", color = palette.text,
+                                    fontSize = 14.sp, fontWeight = FontWeight(600)
+                                )
+                            }
+                        }
+                    } else if (apps == null) {
                         Box(Modifier.fillMaxWidth().weight(1f).padding(top = 60.dp), Alignment.TopCenter) {
                             Text("Procurando jogos…", color = palette.muted, fontSize = 15.sp)
                         }
@@ -1650,6 +1788,20 @@ private fun HubApp(refresh: Int) {
                                 "Adicione jogos pelo menu de três pontinhos.",
                                 color = palette.muted, fontSize = 14.sp, textAlign = TextAlign.Center
                             )
+                            Spacer(Modifier.height(16.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(palette.menuBg)
+                                    .border(1.dp, palette.menuLine, RoundedCornerShape(999.dp))
+                                    .clickable { addOpen = true }
+                                    .padding(horizontal = 20.dp, vertical = 11.dp)
+                            ) {
+                                Text(
+                                    "Adicionar jogos", color = palette.text,
+                                    fontSize = 14.sp, fontWeight = FontWeight(600)
+                                )
+                            }
                         }
                     } else {
                         LazyVerticalGrid(
@@ -1669,6 +1821,7 @@ private fun HubApp(refresh: Int) {
                                     selected = game.pkg in selected,
                                     selecting = selecting,
                                     dragging = dragging,
+                                    usageGranted = usageGranted,
                                     sheetIconScale = if (
                                         sheetActive && draggingPkg == null &&
                                         lastSheet?.pkg == game.pkg
@@ -1900,8 +2053,16 @@ private fun HubApp(refresh: Int) {
                                             Box(
                                                 Modifier.fillMaxSize()
                                                     .clip(RoundedCornerShape(22.dp))
-                                                    .background(palette.press)
-                                            )
+                                                    .background(palette.press),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    cell.game.name.take(1).uppercase(),
+                                                    color = palette.faint,
+                                                    fontSize = 34.sp,
+                                                    fontWeight = FontWeight(650)
+                                                )
+                                            }
                                         } else {
                                             Image(
                                                 icon,
@@ -1942,7 +2103,9 @@ private fun HubApp(refresh: Int) {
                                     }
                                     Spacer(Modifier.height(3.dp))
                                     Text(
-                                        formatLastPlayed(cell.game.lastPlayed),
+                                        remember(cell.game.lastPlayed, usageGranted) {
+                                            formatLastPlayed(cell.game.lastPlayed, usageGranted)
+                                        },
                                         color = palette.muted, fontSize = 12.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -2277,6 +2440,7 @@ private fun HubApp(refresh: Int) {
                         palette = palette,
                         candidates = candidates,
                         hidden = hidden,
+                        loading = apps == null,
                         onClose = { addOpen = false },
                         onAdd = { game ->
                             added = added + game.pkg
@@ -2322,6 +2486,7 @@ private fun GameCell(
     selected: Boolean,
     selecting: Boolean,
     dragging: Boolean,
+    usageGranted: Boolean,
     sheetIconScale: (() -> Float)? = null,
     modifier: Modifier = Modifier,
     onPositioned: (Rect) -> Unit = {},
@@ -2519,8 +2684,14 @@ private fun GameCell(
                 if (icon == null) {
                     Box(
                         Modifier.fillMaxSize().clip(RoundedCornerShape(22.dp))
-                            .background(palette.press)
-                    )
+                            .background(palette.press),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            game.name.take(1).uppercase(), color = palette.faint,
+                            fontSize = 34.sp, fontWeight = FontWeight(650)
+                        )
+                    }
                 } else {
                     Image(
                         icon, contentDescription = game.name,
@@ -2572,7 +2743,10 @@ private fun GameCell(
         }
         Spacer(Modifier.height(3.dp))
         Text(
-            formatLastPlayed(game.lastPlayed), color = palette.muted, fontSize = 12.5.sp,
+            remember(game.lastPlayed, usageGranted) {
+                formatLastPlayed(game.lastPlayed, usageGranted)
+            },
+            color = palette.muted, fontSize = 12.5.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis
         )
     }
@@ -2803,12 +2977,16 @@ private fun AddGamesScreen(
     palette: Palette,
     candidates: List<Game>,
     hidden: Set<String>,
+    loading: Boolean,
     onClose: () -> Unit,
     onAdd: (Game) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
-    val filtered = candidates.filter {
-        query.isBlank() || it.name.lowercase().contains(query.trim().lowercase())
+    val queryNorm = remember(query) { normalizeName(query.trim()) }
+    val filtered = remember(candidates, queryNorm) {
+        candidates.filter {
+            queryNorm.isBlank() || it.nameNorm.contains(queryNorm)
+        }
     }
     Column(
         modifier = Modifier
@@ -2863,7 +3041,11 @@ private fun AddGamesScreen(
         if (filtered.isEmpty()) {
             Box(Modifier.fillMaxWidth().padding(top = 50.dp), Alignment.Center) {
                 Text(
-                    if (candidates.isEmpty()) "Todos os jogos já estão no e. hub." else "Nada com esse nome.",
+                    when {
+                        loading -> "Procurando aplicativos…"
+                        candidates.isEmpty() -> "Todos os jogos já estão no e. hub."
+                        else -> "Nada com esse nome."
+                    },
                     color = palette.muted, fontSize = 15.sp, textAlign = TextAlign.Center
                 )
             }
@@ -2890,8 +3072,15 @@ private fun AddGamesScreen(
                                 Box(
                                     Modifier.fillMaxSize()
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(palette.press)
-                                )
+                                        .background(palette.press),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        game.name.take(1).uppercase(),
+                                        color = palette.faint, fontSize = 20.sp,
+                                        fontWeight = FontWeight(650)
+                                    )
+                                }
                             } else {
                                 Image(
                                     icon, contentDescription = game.name,
@@ -2913,6 +3102,7 @@ private fun AddGamesScreen(
                                 when {
                                     game.pkg in hidden -> "Removido do e. hub"
                                     game.isGameCategory -> "Jogo"
+                                    game.isSystem -> "Aplicativo do sistema"
                                     else -> "Aplicativo"
                                 },
                                 color = palette.muted, fontSize = 13.sp
