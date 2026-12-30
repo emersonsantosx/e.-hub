@@ -3,14 +3,17 @@ package com.emery.hub
 import android.app.ActivityOptions
 import android.app.AppOpsManager
 import android.app.usage.UsageStatsManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.drawable.ColorDrawable
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.drawable.AdaptiveIconDrawable
@@ -110,6 +113,8 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -192,6 +197,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Fundo e barras ja no tema guardado antes do primeiro quadro:
+        // o tema padrao e claro e a janela nascia preta, piscando na
+        // abertura.
+        val storedTheme = getSharedPreferences("ehub", MODE_PRIVATE)
+            .getString("theme", "LIGHT")
+        val night = (resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val dark = storedTheme == "DARK" || (storedTheme == "SYSTEM" && night)
+        val bg = if (dark) 0xFF0B0B0E.toInt() else 0xFFF5F5F7.toInt()
+        window.setBackgroundDrawable(ColorDrawable(bg))
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
         // A abertura do sistema nao pode interferir no efeito de imersao:
         // nenhuma animacao de janela ao abrir ou fechar o e. hub.
         if (Build.VERSION.SDK_INT >= 34) {
@@ -1223,8 +1241,12 @@ private fun HubApp(refresh: Int) {
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
     var sheetSize by remember { mutableStateOf(IntSize.Zero) }
     var addOpen by remember { mutableStateOf(false) }
-    var selecting by remember { mutableStateOf(false) }
-    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selecting by rememberSaveable { mutableStateOf(false) }
+    var selected by rememberSaveable(
+        stateSaver = listSaver<Set<String>, String>(
+            save = { it.toList() }, restore = { it.toSet() }
+        )
+    ) { mutableStateOf<Set<String>>(emptySet()) }
     var pill by remember { mutableStateOf<String?>(null) }
     // Efeito de imersao ao abrir um jogo: posicoes reais das celulas na
     // tela, guardadas fora do estado para nao recompor a grade a cada
@@ -1413,6 +1435,34 @@ private fun HubApp(refresh: Int) {
     }
     // Disco guarda so icone de jogo mostrado; candidato de Adicionar
     // jogos nao fica gravado para sempre.
+    var packageTick by remember { mutableIntStateOf(0) }
+    var pendingReload by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                packageTick++
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        context.registerReceiver(receiver, filter)
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+    LaunchedEffect(packageTick) {
+        if (packageTick > 0) {
+            if (immersion == null) appsRefresh++ else pendingReload = true
+        }
+    }
+    LaunchedEffect(immersion) {
+        if (immersion == null && pendingReload) {
+            pendingReload = false
+            appsRefresh++
+        }
+    }
     val shownKeys = remember(shown) { shown.map { IconCache.key(it) } }
     LaunchedEffect(shownKeys) {
         if (shown.isNotEmpty()) {
@@ -1446,9 +1496,9 @@ private fun HubApp(refresh: Int) {
 
     // Desinstalar varios: o Android confirma um por vez, entao a fila anda
     // sozinha a cada volta para o e. hub, como no Gaming Hub.
-    var uninstallQueue by remember { mutableStateOf<List<String>>(emptyList()) }
-    var uninstallAwaiting by remember { mutableStateOf(false) }
-    var uninstallCurrent by remember { mutableStateOf<String?>(null) }
+    var uninstallQueue by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var uninstallAwaiting by rememberSaveable { mutableStateOf(false) }
+    var uninstallCurrent by rememberSaveable { mutableStateOf<String?>(null) }
     fun isInstalled(pkg: String): Boolean = try {
         context.packageManager.getPackageInfo(pkg, 0)
         true
@@ -3218,7 +3268,7 @@ private fun AddGamesScreen(
     onClose: () -> Unit,
     onAdd: (Game) -> Unit
 ) {
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(Unit) {
