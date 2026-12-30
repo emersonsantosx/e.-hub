@@ -97,6 +97,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -728,6 +730,7 @@ private fun formatLastPlayed(time: Long, usageGranted: Boolean = true): String {
 
 // ---------------------------------------------------------------- tema
 
+@Immutable
 private data class Palette(
     val bg: Color, val text: Color, val muted: Color, val faint: Color,
     val menuBg: Color, val menuLine: Color, val press: Color, val pillBg: Color
@@ -759,14 +762,11 @@ private val FontProvider = GoogleFont.Provider(
     certificates = R.array.com_google_android_gms_fonts_certs
 )
 private val InterTight = GoogleFont("Inter Tight")
+// So os pesos que cabecalho e marca usam: cada peso a mais era um
+// download a mais do Google Fonts sem uso nenhum.
 private val EmeryFont = FontFamily(
-    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.ExtraLight),
     Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.Light),
-    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.Normal),
-    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.Medium),
-    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.SemiBold),
-    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.Bold),
-    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.ExtraBold)
+    Font(googleFont = InterTight, fontProvider = FontProvider, weight = FontWeight.Medium)
 )
 
 // ------------------------------------------------------- efeito imersao
@@ -978,32 +978,46 @@ private data class SheetItemVisual(
 private val SHEET_EASE_OUT = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 private val SHEET_EASE_IN = CubicBezierEasing(0.5f, 0f, 0.75f, 0f)
 
+private val SHEET_OFF = floatArrayOf(0f, .38f, .68f, .86f, 1f)
+private val SHEET_SCALE = floatArrayOf(.76f, .94f, 1.025f, .996f, 1f)
+private val SHEET_SHIFT = floatArrayOf(24f, 8f, -2f, .5f, 0f)
+private val SHEET_ALPHA = floatArrayOf(0f, .6f, .97f, 1f, 1f)
+private val SHEET_SCRIM_OFF = floatArrayOf(0f, .45f, 1f)
+private val SHEET_SCRIM = floatArrayOf(0f, .55f, 1f)
+private val SHEET_ICON_OFF = floatArrayOf(0f, .55f, 1f)
+private val SHEET_ICON = floatArrayOf(.93f, 1.045f, 1f)
+private val SHEET_CLOSE_OFF = floatArrayOf(0f, 1f / 3f, 2f / 3f, 1f)
+private val SHEET_CLOSE_SCALE = floatArrayOf(1f, 1.012f, .94f, .80f)
+private val SHEET_CLOSE_SHIFT = floatArrayOf(0f, -2f, 10f, 20f)
+private val SHEET_CLOSE_ALPHA = floatArrayOf(1f, 1f, .75f, 0f)
+private val SHEET_CLOSE_SCRIM_OFF = floatArrayOf(0f, .55f, 1f)
+private val SHEET_CLOSE_SCRIM = floatArrayOf(1f, .45f, 0f)
+private val SHEET_ITEM_OFF = floatArrayOf(0f, .6f, 1f)
+private val SHEET_ITEM_SCALE = floatArrayOf(.96f, .988f, 1f)
+private val SHEET_ITEM_SHIFT = floatArrayOf(14f, 3.5f, 0f)
+private val SHEET_ITEM_ALPHA = floatArrayOf(0f, .85f, 1f)
+
 private fun sheetVisualAt(t: Float, closing: Boolean): SheetVisual =
     if (!closing) {
-        val off = floatArrayOf(0f, .38f, .68f, .86f, 1f)
         val scrimT = (t * 345f / 300f).coerceIn(0f, 1f)
         SheetVisual(
-            scale = interp(off, floatArrayOf(.76f, .94f, 1.025f, .996f, 1f), t),
-            shiftDp = interp(off, floatArrayOf(24f, 8f, -2f, .5f, 0f), t),
-            alpha = interp(off, floatArrayOf(0f, .6f, .97f, 1f, 1f), t),
-            scrim = .34f * interp(
-                floatArrayOf(0f, .45f, 1f), floatArrayOf(0f, .55f, 1f), scrimT
-            ),
+            scale = interp(SHEET_OFF, SHEET_SCALE, t),
+            shiftDp = interp(SHEET_OFF, SHEET_SHIFT, t),
+            alpha = interp(SHEET_OFF, SHEET_ALPHA, t),
+            scrim = .34f * interp(SHEET_SCRIM_OFF, SHEET_SCRIM, scrimT),
             iconScale = interp(
-                floatArrayOf(0f, .55f, 1f), floatArrayOf(.93f, 1.045f, 1f),
-                SHEET_EASE_OUT.transform(t)
+                SHEET_ICON_OFF, SHEET_ICON, SHEET_EASE_OUT.transform(t)
             )
         )
     } else {
         val q = 1f - t
-        val off = floatArrayOf(0f, 1f / 3f, 2f / 3f, 1f)
         val scrimT = (q * 240f / 215f).coerceIn(0f, 1f)
         SheetVisual(
-            scale = interp(off, floatArrayOf(1f, 1.012f, .94f, .80f), q),
-            shiftDp = interp(off, floatArrayOf(0f, -2f, 10f, 20f), q),
-            alpha = interp(off, floatArrayOf(1f, 1f, .75f, 0f), q),
+            scale = interp(SHEET_CLOSE_OFF, SHEET_CLOSE_SCALE, q),
+            shiftDp = interp(SHEET_CLOSE_OFF, SHEET_CLOSE_SHIFT, q),
+            alpha = interp(SHEET_CLOSE_OFF, SHEET_CLOSE_ALPHA, q),
             scrim = .34f * interp(
-                floatArrayOf(0f, .55f, 1f), floatArrayOf(1f, .45f, 0f), scrimT
+                SHEET_CLOSE_SCRIM_OFF, SHEET_CLOSE_SCRIM, scrimT
             ),
             iconScale = 1f
         )
@@ -1019,11 +1033,10 @@ private fun sheetItemVisualAt(
         val order = if (above) 4 - index else index
         val local = ((t * 345f - order * 24f) / 245f).coerceIn(0f, 1f)
         val eased = SHEET_EASE_OUT.transform(local)
-        val off = floatArrayOf(0f, .6f, 1f)
         SheetItemVisual(
-            scale = interp(off, floatArrayOf(.96f, .988f, 1f), eased),
-            shiftDp = interp(off, floatArrayOf(14f, 3.5f, 0f), eased),
-            alpha = interp(off, floatArrayOf(0f, .85f, 1f), eased)
+            scale = interp(SHEET_ITEM_OFF, SHEET_ITEM_SCALE, eased),
+            shiftDp = interp(SHEET_ITEM_OFF, SHEET_ITEM_SHIFT, eased),
+            alpha = interp(SHEET_ITEM_OFF, SHEET_ITEM_ALPHA, eased)
         )
     } else {
         val q = 1f - t
@@ -1060,6 +1073,26 @@ private fun blendSheetItemVisual(
     )
 }
 
+// Acoes da celula num objeto estavel so: lambda nova a cada recomposicao
+// fazia todas as celulas visiveis recomporem juntas a cada pilula, menu
+// ou selecao. Os campos sao atualizados a cada composicao e lidos no
+// gesto, entao o objeto e sempre o mesmo e a celula pode pular.
+@Stable
+private class CellCallbacks {
+    var onClick: (Game) -> Unit = {}
+    var onLongClick: (Game, Rect?) -> Unit = { _, _ -> }
+    var onDragStart: (Game) -> Unit = {}
+    var onDrag: (Game, Offset) -> Boolean = { _, _ -> false }
+    var onDragEnd: (Game, Boolean, Boolean) -> Unit = { _, _, _ -> }
+    var onPositioned: (String, Rect) -> Unit = { _, _ -> }
+    var sheetIconScale: () -> Float = { 1f }
+}
+
+private class CoordHolder {
+    var cell: LayoutCoordinates? = null
+    var icon: LayoutCoordinates? = null
+}
+
 // ---------------------------------------------------------------- tela
 
 @Composable
@@ -1076,10 +1109,11 @@ private fun HubApp(refresh: Int) {
     val palette = if (dark) DarkPalette else LightPalette
 
     val view = LocalView.current
-    SideEffect {
+    LaunchedEffect(dark) {
         val window = (view.context as ComponentActivity).window
-        window.statusBarColor = android.graphics.Color.parseColor(if (dark) "#0b0b0e" else "#f5f5f7")
-        window.navigationBarColor = window.statusBarColor
+        val barColor = if (dark) 0xFF0B0B0E.toInt() else 0xFFF5F5F7.toInt()
+        window.statusBarColor = barColor
+        window.navigationBarColor = barColor
         WindowCompat.getInsetsController(window, view).apply {
             isAppearanceLightStatusBars = !dark
             isAppearanceLightNavigationBars = !dark
@@ -1364,6 +1398,10 @@ private fun HubApp(refresh: Int) {
         }
     }
 
+    LaunchedEffect(shown) {
+        val shownPkgs = shown.map { it.pkg }.toSet()
+        cellRects.keys.retainAll(shownPkgs)
+    }
     LaunchedEffect(apps) {
         val currentApps = apps
         if (currentApps != null) {
@@ -1658,21 +1696,121 @@ private fun HubApp(refresh: Int) {
         }
     }
 
+    val cellCallbacks = remember { CellCallbacks() }
+    SideEffect {
+        cellCallbacks.onClick = { game ->
+            if (addOpen || menuOpen || sheetGame != null || immersion != null) {
+                // Camada por cima: toque nao atravessa para a grade.
+            } else if (selecting) {
+                selected = if (game.pkg in selected) {
+                    selected - game.pkg
+                } else {
+                    selected + game.pkg
+                }
+            } else {
+                launch(game)
+            }
+        }
+        cellCallbacks.onLongClick = { game, anchor ->
+            // Como no Gaming Hub: segurar abre a janela na hora, sobre o
+            // aplicativo, com o dedo ainda no icone.
+            if (!selecting && !addOpen && !menuOpen && sheetGame == null &&
+                draggingPkg == null && immersion == null
+            ) {
+                sheetAnchor = anchor
+                sheetGame = game
+                sheetHolding = true
+            }
+        }
+        cellCallbacks.onDragStart = { game ->
+            settleGeneration++
+            settling = false
+            dragStartOrder = manualOrder
+            dragStartSort = sort
+            dragSwitchedSort = false
+            draggingPkg = game.pkg
+            dragOffset.value = Offset.Zero
+        }
+        cellCallbacks.onDrag = { game, delta ->
+            // So depois que arrasta e que a janela some e o arrasto
+            // organiza.
+            if (sheetGame?.pkg == game.pkg) {
+                sheetGame = null
+                sheetHolding = false
+            }
+            dragOffset.value += delta
+            updateDragTarget()
+        }
+        cellCallbacks.onDragEnd = { game, moved, canceled ->
+            sheetHolding = false
+            if (canceled && !moved && sheetGame?.pkg == game.pkg) {
+                sheetGame = null
+            }
+            if (moved && canceled) {
+                // Cancelamento do sistema desfaz a reorganizacao parcial.
+                dragStartOrder?.let { manualOrder = it }
+                dragStartSort?.let { sort = it }
+            } else if (moved) {
+                // Modo e ordem gravados juntos, so ao soltar.
+                prefs.saveManualOrder(manualOrder)
+                if (dragSwitchedSort) {
+                    prefs.sort = SortMode.MANUAL
+                    showPill("Ordenado pela minha ordem")
+                }
+            }
+            dragStartOrder = null
+            dragStartSort = null
+            dragSwitchedSort = false
+            if (!moved || dragOffset.value == Offset.Zero) {
+                draggingPkg = null
+                dragOffset.value = Offset.Zero
+            } else {
+                // Assenta na celula deslizando, sem salto seco. A geracao
+                // impede o assentamento antigo de limpar um arrasto novo.
+                val generation = ++settleGeneration
+                settling = true
+                scope.launch {
+                    val start = dragOffset.value
+                    val startTime = withFrameMillis { it }
+                    var t = 0f
+                    while (t < 1f && generation == settleGeneration) {
+                        withFrameMillis { frame ->
+                            t = ((frame - startTime) / 170f).coerceIn(0f, 1f)
+                        }
+                        if (generation != settleGeneration) break
+                        val eased = 1f - (1f - t) * (1f - t)
+                        dragOffset.value = start * (1f - eased)
+                    }
+                    if (generation == settleGeneration) {
+                        dragOffset.value = Offset.Zero
+                        draggingPkg = null
+                        settling = false
+                    }
+                }
+            }
+        }
+        cellCallbacks.onPositioned = { pkg, rect -> cellRects[pkg] = rect }
+        cellCallbacks.sheetIconScale = { currentSheetVisual().iconScale }
+    }
+
     MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
         Surface(modifier = Modifier.fillMaxSize(), color = palette.bg) {
             Box(modifier = Modifier.fillMaxSize().onSizeChanged { rootSize = it }) {
                 // Veu escuro do efeito, atras da tela: o fundo escurece no
-                // mesmo ritmo do avanco, como na previa.
-                Box(
-                    Modifier.fillMaxSize()
-                        .graphicsLayer {
-                            val current = immersion
-                            alpha = if (current == null) 0f else
-                                veilAlpha(immersionProgress.value, immersionReturning, current.returnTotal) *
-                                    overlayAlpha
-                        }
-                        .background(Color(0xFF0B0B10))
-                )
+                // mesmo ritmo do avanco, como na previa. Fora do efeito
+                // nem compoe, era uma camada de tela cheia a toa.
+                if (immersion != null) {
+                    Box(
+                        Modifier.fillMaxSize()
+                            .graphicsLayer {
+                                val current = immersion
+                                alpha = if (current == null) 0f else
+                                    veilAlpha(immersionProgress.value, immersionReturning, current.returnTotal) *
+                                        overlayAlpha
+                            }
+                            .background(Color(0xFF0B0B10))
+                    )
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -1898,7 +2036,9 @@ private fun HubApp(refresh: Int) {
                             horizontalArrangement = Arrangement.spacedBy(18.dp),
                             verticalArrangement = Arrangement.spacedBy(32.dp),
                             contentPadding = PaddingValues(bottom = if (selecting) 104.dp else 28.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).graphicsLayer {
+                                alpha = if (immersion == null) 1f else 0f
+                            }
                         ) {
                             items(shown, key = { it.pkg }) { game ->
                                 val dragging = game.pkg == draggingPkg
@@ -1910,15 +2050,11 @@ private fun HubApp(refresh: Int) {
                                     selecting = selecting,
                                     dragging = dragging,
                                     usageGranted = usageGranted,
-                                    sheetIconScale = if (
-                                        sheetActive && draggingPkg == null &&
-                                        lastSheet?.pkg == game.pkg
-                                    ) {
-                                        { currentSheetVisual().iconScale }
-                                    } else {
-                                        null
-                                    },
-                                    modifier = (if (dragging) {
+                                    sheetScaleActive = sheetActive &&
+                                        draggingPkg == null &&
+                                        lastSheet?.pkg == game.pkg,
+                                    callbacks = cellCallbacks,
+                                    modifier = if (dragging) {
                                         Modifier
                                             .zIndex(2f)
                                             .graphicsLayer {
@@ -1927,119 +2063,6 @@ private fun HubApp(refresh: Int) {
                                             }
                                     } else {
                                         Modifier.animateItem(placementSpec = tween(200))
-                                    }).graphicsLayer {
-                                        alpha = if (immersion == null) 1f
-                                            else 1f - overlayAlpha
-                                    },
-                                    onPositioned = { cellRects[game.pkg] = it },
-                                    onClick = {
-                                        if (addOpen || menuOpen ||
-                                            sheetGame != null || immersion != null
-                                        ) {
-                                            // Camada por cima: toque nao
-                                            // atravessa para a grade.
-                                        } else if (selecting) {
-                                            selected = if (game.pkg in selected) {
-                                                selected - game.pkg
-                                            } else {
-                                                selected + game.pkg
-                                            }
-                                        } else {
-                                            launch(game)
-                                        }
-                                    },
-                                    onLongClick = { anchor ->
-                                        // Como no Gaming Hub: segurar abre a
-                                        // janela na hora, sobre o aplicativo,
-                                        // com o dedo ainda no icone.
-                                        if (!selecting && !addOpen && !menuOpen &&
-                                            sheetGame == null &&
-                                            draggingPkg == null &&
-                                            immersion == null
-                                        ) {
-                                            sheetAnchor = anchor
-                                            sheetGame = game
-                                            sheetHolding = true
-                                        }
-                                    },
-                                    onDragStart = {
-                                        settleGeneration++
-                                        settling = false
-                                        dragStartOrder = manualOrder
-                                        dragStartSort = sort
-                                        dragSwitchedSort = false
-                                        draggingPkg = game.pkg
-                                        dragOffset.value = Offset.Zero
-                                    },
-                                    onDrag = { delta ->
-                                        // So depois que arrasta e que a
-                                        // janela some e o arrasto organiza.
-                                        if (sheetGame?.pkg == game.pkg) {
-                                            sheetGame = null
-                                            sheetHolding = false
-                                        }
-                                        dragOffset.value += delta
-                                        updateDragTarget()
-                                    },
-                                    onDragEnd = { moved, canceled ->
-                                        sheetHolding = false
-                                        if (canceled && !moved &&
-                                            sheetGame?.pkg == game.pkg
-                                        ) {
-                                            sheetGame = null
-                                        }
-                                        if (moved && canceled) {
-                                            // Cancelamento do sistema
-                                            // desfaz a reorganizacao
-                                            // parcial, nao salva.
-                                            dragStartOrder?.let { manualOrder = it }
-                                            dragStartSort?.let { sort = it }
-                                        } else if (moved) {
-                                            // Modo e ordem gravados
-                                            // juntos, so ao soltar.
-                                            prefs.saveManualOrder(manualOrder)
-                                            if (dragSwitchedSort) {
-                                                prefs.sort = SortMode.MANUAL
-                                                showPill(
-                                                    "Ordenado pela minha ordem"
-                                                )
-                                            }
-                                        }
-                                        dragStartOrder = null
-                                        dragStartSort = null
-                                        dragSwitchedSort = false
-                                        if (!moved || dragOffset.value == Offset.Zero) {
-                                            draggingPkg = null
-                                            dragOffset.value = Offset.Zero
-                                        } else {
-                                            // Assenta na celula deslizando,
-                                            // sem salto seco. A geracao
-                                            // impede o assentamento antigo
-                                            // de limpar um arrasto novo.
-                                            val generation = ++settleGeneration
-                                            settling = true
-                                            scope.launch {
-                                                val start = dragOffset.value
-                                                val startTime = withFrameMillis { it }
-                                                var t = 0f
-                                                while (t < 1f &&
-                                                    generation == settleGeneration
-                                                ) {
-                                                    withFrameMillis { frame ->
-                                                        t = ((frame - startTime) / 170f)
-                                                            .coerceIn(0f, 1f)
-                                                    }
-                                                    if (generation != settleGeneration) break
-                                                    val eased = 1f - (1f - t) * (1f - t)
-                                                    dragOffset.value = start * (1f - eased)
-                                                }
-                                                if (generation == settleGeneration) {
-                                                    dragOffset.value = Offset.Zero
-                                                    draggingPkg = null
-                                                    settling = false
-                                                }
-                                            }
-                                        }
                                     }
                                 )
                             }
@@ -2064,7 +2087,8 @@ private fun HubApp(refresh: Int) {
                                     horizontalArrangement = Arrangement.Center
                                 ) {
                                     var cursorVisible by remember { mutableStateOf(true) }
-                                    LaunchedEffect(Unit) {
+                                    LaunchedEffect(hubResumed) {
+                                        if (!hubResumed) return@LaunchedEffect
                                         while (true) {
                                             delay(400)
                                             cursorVisible = !cursorVisible
@@ -2665,14 +2689,9 @@ private fun GameCell(
     selecting: Boolean,
     dragging: Boolean,
     usageGranted: Boolean,
-    sheetIconScale: (() -> Float)? = null,
-    modifier: Modifier = Modifier,
-    onPositioned: (Rect) -> Unit = {},
-    onClick: () -> Unit,
-    onLongClick: (Rect?) -> Unit,
-    onDragStart: () -> Unit,
-    onDrag: (Offset) -> Boolean,
-    onDragEnd: (moved: Boolean, canceled: Boolean) -> Unit
+    sheetScaleActive: Boolean,
+    callbacks: CellCallbacks,
+    modifier: Modifier = Modifier
 ) {
     val haptics = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
@@ -2684,17 +2703,13 @@ private fun GameCell(
         },
         tween(160), label = "press"
     )
-    var cellCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var iconCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    val currentOnClick by rememberUpdatedState(onClick)
-    val currentOnLongClick by rememberUpdatedState(onLongClick)
-    val currentOnDragStart by rememberUpdatedState(onDragStart)
-    val currentOnDrag by rememberUpdatedState(onDrag)
-    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    // Coordenadas fora de estado: escrever estado a cada rolagem
+    // recomponha a celula sem ninguem ler o valor na composicao.
+    val coords = remember { CoordHolder() }
     val currentDragging by rememberUpdatedState(dragging)
     val currentSelecting by rememberUpdatedState(selecting)
     DisposableEffect(game.pkg) {
-        onDispose { if (currentDragging) currentOnDragEnd(true, true) }
+        onDispose { if (currentDragging) callbacks.onDragEnd(game, true, true) }
     }
     val lastPlayedText = remember(game.lastPlayed, usageGranted) {
         formatLastPlayed(game.lastPlayed, usageGranted)
@@ -2705,18 +2720,19 @@ private fun GameCell(
                 role = Role.Button
                 contentDescription = "${game.name}, $lastPlayedText"
                 onClick {
-                    currentOnClick()
+                    callbacks.onClick(game)
                     true
                 }
                 if (!currentSelecting) {
                     onLongClick {
-                        currentOnLongClick(
-                            iconCoords?.let { coords ->
+                        callbacks.onLongClick(
+                            game,
+                            coords.icon?.let { icon ->
                                 Rect(
-                                    coords.positionInRoot(),
+                                    icon.positionInRoot(),
                                     Size(
-                                        coords.size.width.toFloat(),
-                                        coords.size.height.toFloat()
+                                        icon.size.width.toFloat(),
+                                        icon.size.height.toFloat()
                                     )
                                 )
                             }
@@ -2726,8 +2742,9 @@ private fun GameCell(
                 }
             }
             .onGloballyPositioned {
-                cellCoords = it
-                onPositioned(
+                coords.cell = it
+                callbacks.onPositioned(
+                    game.pkg,
                     Rect(
                         it.positionInRoot(),
                         Size(it.size.width.toFloat(), it.size.height.toFloat())
@@ -2744,7 +2761,7 @@ private fun GameCell(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     pressed = true
                     fun rootPosition(position: Offset): Offset =
-                        cellCoords?.localToRoot(position) ?: position
+                        coords.cell?.localToRoot(position) ?: position
                     val downRoot = rootPosition(down.position)
                     var lastRoot = downRoot
                     val beforeLongPress = withTimeoutOrNull(
@@ -2759,11 +2776,11 @@ private fun GameCell(
                             // na API publica do Compose e quebrou o build.
                             if (!change.pressed) {
                                 // Soltar fora da celula nao abre o jogo.
-                                val inside = cellCoords?.let { coords ->
+                                val inside = coords.cell?.let { cell ->
                                     change.position.x >= -24f &&
                                         change.position.y >= -24f &&
-                                        change.position.x <= coords.size.width + 24f &&
-                                        change.position.y <= coords.size.height + 24f
+                                        change.position.x <= cell.size.width + 24f &&
+                                        change.position.y <= cell.size.height + 24f
                                 } ?: true
                                 return@withTimeoutOrNull if (
                                     event.type == PointerEventType.Release && inside
@@ -2785,7 +2802,7 @@ private fun GameCell(
                     when (beforeLongPress) {
                         "tap" -> {
                             pressed = false
-                            currentOnClick()
+                            callbacks.onClick(game)
                             continue
                         }
                         "scroll", "cancel" -> {
@@ -2819,13 +2836,14 @@ private fun GameCell(
                     // janela some e o arrasto organiza; soltar sem arrastar
                     // mantem a janela aberta para escolher.
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    currentOnLongClick(
-                        iconCoords?.let { coords ->
+                    callbacks.onLongClick(
+                        game,
+                        coords.icon?.let { icon ->
                             Rect(
-                                coords.positionInRoot(),
+                                icon.positionInRoot(),
                                 Size(
-                                    coords.size.width.toFloat(),
-                                    coords.size.height.toFloat()
+                                    icon.size.width.toFloat(),
+                                    icon.size.height.toFloat()
                                 )
                             )
                         }
@@ -2857,7 +2875,7 @@ private fun GameCell(
                                 // a janela some no primeiro onDrag. O
                                 // acumulado ate o limiar nao entra de uma
                                 // vez, era o pulinho do icone.
-                                currentOnDragStart()
+                                callbacks.onDragStart(game)
                                 total * ((distance - viewConfiguration.touchSlop) / distance)
                             } else {
                                 Offset.Zero
@@ -2865,14 +2883,14 @@ private fun GameCell(
                         } else {
                             delta
                         }
-                        if (moved && currentOnDrag(dragDelta)) {
+                        if (moved && callbacks.onDrag(game, dragDelta)) {
                             haptics.performHapticFeedback(
                                 HapticFeedbackType.TextHandleMove
                             )
                         }
                     }
                     pressed = false
-                    currentOnDragEnd(moved, canceled)
+                    callbacks.onDragEnd(game, moved, canceled)
                 }
             }
             },
@@ -2880,7 +2898,7 @@ private fun GameCell(
     ) {
         Box(
             modifier = Modifier.fillMaxWidth().aspectRatio(1f)
-                .onGloballyPositioned { iconCoords = it }
+                .onGloballyPositioned { coords.icon = it }
         ) {
             Box(
                 modifier = Modifier
@@ -2889,7 +2907,7 @@ private fun GameCell(
                         // Com a janelinha aberta o icone respira junto,
                         // como na previa; arrastando, vale o levantamento
                         // do arrasto.
-                        val iconScale = sheetIconScale?.invoke() ?: scale
+                        val iconScale = if (sheetScaleActive) callbacks.sheetIconScale() else scale
                         scaleX = iconScale
                         scaleY = iconScale
                     },
