@@ -339,6 +339,25 @@ private class Prefs(context: Context) {
         sp.edit().putLong("opened:$pkg", System.currentTimeMillis()).apply()
 }
 
+// Jogo adicionado na mao entra como primeiro dos nao fixados, como no
+// Gaming Hub: sai da posicao antiga na ordem manual, se tinha uma, e
+// entra logo depois dos fixados que ja estao nela. Quem esta fixado nao
+// sai do lugar: na grade ele forma o primeiro grupo em qualquer
+// ordenacao, e a posicao do novo so e comparada com a dos nao fixados,
+// entao fixado fora desta lista tambem continua na frente dele.
+// Adicionar outro depois coloca esse outro na frente, o mais novo
+// primeiro.
+private fun manualOrderWithAddedFirst(
+    order: List<String>,
+    pinned: Set<String>,
+    pkg: String
+): List<String> {
+    val rest = order.distinct().filter { it != pkg }
+    val at = rest.indexOfFirst { it !in pinned }
+    return if (at < 0) rest + pkg
+    else rest.subList(0, at) + pkg + rest.subList(at, rest.size)
+}
+
 private fun hasUsageAccess(context: Context): Boolean {
     val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
     val mode = if (android.os.Build.VERSION.SDK_INT >= 29) {
@@ -2681,8 +2700,20 @@ private fun HubApp(refresh: Int) {
                         onAdd = { game ->
                             added = added + game.pkg
                             hidden = hidden - game.pkg
+                            // Primeiro dos nao fixados na ordem manual,
+                            // inclusive jogo removido voltando, que nao
+                            // guarda a posicao antiga. Nas ordenacoes
+                            // automaticas quem manda continua sendo o
+                            // criterio escolhido, alfabetica, jogados ou
+                            // instalados recentemente, sem a grade
+                            // reorganizar de surpresa; a posicao nova
+                            // fica guardada na ordem manual.
+                            manualOrder = manualOrderWithAddedFirst(
+                                manualOrder, pinned, game.pkg
+                            )
                             prefs.saveAdded(added)
                             prefs.saveHidden(hidden)
+                            prefs.saveManualOrder(manualOrder)
                             showPill("${game.name} adicionado")
                         }
                     )
