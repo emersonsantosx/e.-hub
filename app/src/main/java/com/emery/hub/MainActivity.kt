@@ -1904,7 +1904,7 @@ private fun HubApp(refresh: Int) {
                         Text(
                             buildAnnotatedString {
                                 withStyle(SpanStyle(color = palette.text, fontWeight = FontWeight.Medium)) { append("e") }
-                                withStyle(SpanStyle(color = EmeryEmeryBlue, fontWeight = FontWeight.Medium)) { append(".") }
+                                withStyle(SpanStyle(color = EmeryBlue, fontWeight = FontWeight.Medium)) { append(".") }
                                 withStyle(SpanStyle(color = palette.muted, fontWeight = FontWeight.Light, fontSize = 21.sp)) { append(" hub") }
                             },
                             fontSize = 26.sp, lineHeight = 32.sp, letterSpacing = (-0.91).sp, fontFamily = EmeryFont
@@ -2162,7 +2162,7 @@ private fun HubApp(refresh: Int) {
                                             ) { append("eme") }
                                             withStyle(
                                                 SpanStyle(
-                                                    color = EmeryEmeryBlue,
+                                                    color = EmeryBlue,
                                                     fontWeight = FontWeight.Medium
                                                 )
                                             ) { append("ry") }
