@@ -55,6 +55,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -144,6 +146,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.focus.FocusRequester
@@ -818,6 +821,45 @@ private val EmeryFont = FontFamily(
 // a mao, quase nada no comeco e acelerando conforme passa pelo usuario,
 // opacidade segurando ate tarde. So transformacao e opacidade, sem
 // desfoque nem sombra animada, para rodar leve.
+
+// Gestos do sistema vencem sempre. Voltar nasce arrastando da margem
+// lateral e inicio da margem inferior; o Android as vezes entrega o
+// toque e a soltada para o aplicativo antes de tomar o gesto, e a
+// soltada dentro da celula, antes do limiar de arrasto, virava clique
+// e abria o jogo da borda ou de baixo. Toque nascido na faixa da
+// margem nunca e da celula, e deslize curto para dentro ou para cima
+// perto da margem tambem nao vira toque. Toque normal no icone, longe
+// da margem ou sem deslize, continua abrindo igual.
+internal fun startsInSystemGestureZone(
+    down: Offset, root: IntSize,
+    leftEdge: Float, rightEdge: Float, bottomEdge: Float
+): Boolean =
+    root.width > 0 && root.height > 0 && (
+        down.x <= leftEdge ||
+            down.x >= root.width - rightEdge ||
+            down.y >= root.height - bottomEdge
+        )
+
+internal fun tapSurvivesSystemGesture(
+    down: Offset, up: Offset, root: IntSize,
+    leftEdge: Float, rightEdge: Float, bottomEdge: Float,
+    touchSlop: Float
+): Boolean {
+    if (startsInSystemGestureZone(down, root, leftEdge, rightEdge, bottomEdge)) {
+        return false
+    }
+    val dx = up.x - down.x
+    val dy = up.y - down.y
+    if (sqrt(dx * dx + dy * dy) > touchSlop) return false
+    // Perto da margem, deslize de metade do limiar ja e gesto do
+    // sistema comecando, nao toque: para dentro nas laterais e para
+    // cima embaixo. Sem deslize, o toque perto da margem abre normal.
+    val half = touchSlop / 2f
+    val fromLeft = down.x <= leftEdge * 2f && dx > half
+    val fromRight = down.x >= root.width - rightEdge * 2f && dx < -half
+    val fromBottom = down.y >= root.height - bottomEdge * 2f && dy < -half
+    return !(fromLeft || fromRight || fromBottom)
+}
 
 private data class Flight(
     val tx: Float, val ty: Float, val px: Float, val py: Float,
@@ -2122,6 +2164,7 @@ private fun HubApp(refresh: Int) {
                                     sheetScaleActive = sheetActive &&
                                         draggingPkg == null &&
                                         lastSheet?.pkg == game.pkg,
+                                    rootSize = rootSize,
                                     callbacks = cellCallbacks,
                                     modifier = if (dragging) {
                                         Modifier
@@ -2771,6 +2814,7 @@ private fun GameCell(
     dragging: Boolean,
     usageGranted: Boolean,
     sheetScaleActive: Boolean,
+    rootSize: IntSize,
     callbacks: CellCallbacks,
     modifier: Modifier = Modifier
 ) {
@@ -2789,6 +2833,27 @@ private fun GameCell(
     val coords = remember { CoordHolder() }
     val currentDragging by rememberUpdatedState(dragging)
     val currentSelecting by rememberUpdatedState(selecting)
+    // Faixas dos gestos do sistema, voltar nas laterais e inicio
+    // embaixo, com piso de 32 dp: a sensibilidade do gesto pode ser
+    // maior que o inset relatado, e a grade comeca a 18 dp da borda,
+    // entao a faixa morde so a beirinha do icone da ponta.
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val gestureInsets = WindowInsets.systemGestures
+    val edgeFloor = with(density) { 32.dp.toPx() }
+    val leftEdge = maxOf(
+        gestureInsets.getLeft(density, layoutDirection).toFloat(), edgeFloor
+    )
+    val rightEdge = maxOf(
+        gestureInsets.getRight(density, layoutDirection).toFloat(), edgeFloor
+    )
+    val bottomEdge = maxOf(
+        gestureInsets.getBottom(density).toFloat(), edgeFloor
+    )
+    val currentRootSize by rememberUpdatedState(rootSize)
+    val currentLeftEdge by rememberUpdatedState(leftEdge)
+    val currentRightEdge by rememberUpdatedState(rightEdge)
+    val currentBottomEdge by rememberUpdatedState(bottomEdge)
     DisposableEffect(game.pkg) {
         onDispose { if (currentDragging) callbacks.onDragEnd(game, true, true) }
     }
@@ -2837,13 +2902,28 @@ private fun GameCell(
             // segurar abre a janela na hora e soltar sem arrastar mantem
             // ela aberta, segurar e arrastar fecha a janela e organiza.
             // Antes de segurar, nada e consumido e a grade rola normal.
+            // Cancelamento do sistema, gesto de voltar ou inicio
+            // tomando o dedo, cancela esta corrotina: o finally apaga o
+            // apertado para o icone nao ficar encolhido preso.
+            try {
             awaitPointerEventScope {
                 while (true) {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    pressed = true
                     fun rootPosition(position: Offset): Offset =
                         coords.cell?.localToRoot(position) ?: position
                     val downRoot = rootPosition(down.position)
+                    // Nasceu na faixa do gesto do sistema: nao e toque,
+                    // nao segura, nao arrasta. O sistema vence e a
+                    // celula nem acende. Sem consumir nada, para nao
+                    // atrapalhar o voltar nem o inicio.
+                    if (startsInSystemGestureZone(
+                            downRoot, currentRootSize,
+                            currentLeftEdge, currentRightEdge, currentBottomEdge
+                        )
+                    ) {
+                        continue
+                    }
+                    pressed = true
                     var lastRoot = downRoot
                     val beforeLongPress = withTimeoutOrNull(
                         viewConfiguration.longPressTimeoutMillis
@@ -2863,8 +2943,19 @@ private fun GameCell(
                                         change.position.x <= cell.size.width + 24f &&
                                         change.position.y <= cell.size.height + 24f
                                 } ?: true
+                                // Soltada que e comeco de gesto do
+                                // sistema, deslize curto para dentro ou
+                                // para cima perto da margem, nao abre.
+                                val survives = tapSurvivesSystemGesture(
+                                    downRoot, rootPosition(change.position),
+                                    currentRootSize,
+                                    currentLeftEdge, currentRightEdge,
+                                    currentBottomEdge,
+                                    viewConfiguration.touchSlop
+                                )
                                 return@withTimeoutOrNull if (
-                                    event.type == PointerEventType.Release && inside
+                                    event.type == PointerEventType.Release &&
+                                    inside && survives
                                 ) {
                                     "tap"
                                 } else {
@@ -2973,6 +3064,13 @@ private fun GameCell(
                     pressed = false
                     callbacks.onDragEnd(game, moved, canceled)
                 }
+            }
+            } finally {
+                pressed = false
+                // Sistema tomou o dedo no meio do arrasto: encerra como
+                // cancelado, desfazendo a reorganizacao parcial, igual
+                // ao onDispose. Sem isso o arrasto ficava preso.
+                if (currentDragging) callbacks.onDragEnd(game, true, true)
             }
             },
         horizontalAlignment = Alignment.CenterHorizontally
